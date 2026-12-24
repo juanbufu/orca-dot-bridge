@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 40 1200 390" role="img" aria-label="How it works: the bridge connects Orca to your dot's chat room, shared with your phone, the web and Codex" font-family="-apple-system,BlinkMacSystemFont,&quot;PingFang SC&quot;,&quot;Microsoft YaHei&quot;,&quot;Noto Sans CJK SC&quot;,&quot;Segoe UI&quot;,sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 9 5 1 9" fill="none" stroke="#5B6470" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<rect y="40" width="1200" height="390" rx="20" fill="#F4F6F8"/>
+<rect x="40" y="82" width="290" height="222" rx="14" fill="#fff" stroke="#D5DBE1"/>
+<text x="62" y="117" font-size="17" font-weight="600" fill="#1B1F24" text-anchor="start">Orca chat</text>
+<path d="M40 136H330" stroke="#E6EAEE"/>
+<rect x="92" y="162" width="218" height="46" rx="14" fill="#1F6FEB"/>
+<text x="201" y="191" font-size="15" font-weight="400" fill="#fff" text-anchor="middle">Can you check this report?</text>
+<circle cx="72" cy="258" r="10" fill="#111827"/><rect x="92" y="235" width="190" height="46" rx="14" fill="#EDF0F3"/>
+<text x="187" y="264" font-size="15" font-weight="400" fill="#1B1F24" text-anchor="middle">Sure, reading it now</text>
+<rect x="478" y="146" width="244" height="124" rx="14" fill="#111827"/>
+<text x="600" y="203" font-size="20" font-weight="600" fill="#fff" text-anchor="middle">orca-dot-bridge</text>
+<text x="600" y="232" font-size="14" font-weight="400" fill="#B8C1CC" text-anchor="middle">one Python file on your computer</text>
+<rect x="870" y="112" width="180" height="192" rx="14" fill="#fff" stroke="#1F6FEB" stroke-width="2"/><circle cx="960" cy="172" r="24" fill="#111827"/>
+<text x="960" y="234" font-size="17" font-weight="600" fill="#1B1F24" text-anchor="middle">Your dot's room</text>
+<text x="960" y="260" font-size="14" font-weight="400" fill="#5B6470" text-anchor="middle">inside ChatGPT</text>
+<path d="M340 190H468" stroke="#5B6470" stroke-width="2" marker-end="url(#a)"/><path d="M468 226H340" stroke="#5B6470" stroke-width="2" marker-end="url(#a)"/>
+<text x="404.0" y="176" font-size="14" font-weight="400" fill="#1B1F24" text-anchor="middle">messages, files</text>
+<text x="404.0" y="250" font-size="14" font-weight="400" fill="#1B1F24" text-anchor="middle">replies, files</text>
+<text x="404.0" y="284" font-size="13" font-weight="600" fill="#5B6470" text-anchor="middle">ACP</text>
+<path d="M732 190H860" stroke="#5B6470" stroke-width="2" marker-end="url(#a)"/><path d="M860 226H732" stroke="#5B6470" stroke-width="2" marker-end="url(#a)"/>
+<text x="796.0" y="176" font-size="14" font-weight="400" fill="#1B1F24" text-anchor="middle">messages, files</text>
+<text x="796.0" y="250" font-size="14" font-weight="400" fill="#1B1F24" text-anchor="middle">replies, files</text>
+<text x="796.0" y="284" font-size="13" font-weight="600" fill="#5B6470" text-anchor="middle">HTTPS</text>
+<path d="M1050 208C1068 208 1056 142 1076 142" fill="none" stroke="#9AA4AF" stroke-width="2"/><rect x="1076" y="122" width="84" height="40" rx="12" fill="#fff" stroke="#D5DBE1"/>
+<text x="1118" y="148" font-size="15" font-weight="400" fill="#1B1F24" text-anchor="middle">Phone</text>
+<path d="M1050 208C1068 208 1056 208 1076 208" fill="none" stroke="#9AA4AF" stroke-width="2"/><rect x="1076" y="188" width="84" height="40" rx="12" fill="#fff" stroke="#D5DBE1"/>
+<text x="1118" y="214" font-size="15" font-weight="400" fill="#1B1F24" text-anchor="middle">Web</text>
+<path d="M1050 208C1068 208 1056 274 1076 274" fill="none" stroke="#9AA4AF" stroke-width="2"/><rect x="1076" y="254" width="84" height="40" rx="12" fill="#fff" stroke="#D5DBE1"/>
+<text x="1118" y="280" font-size="15" font-weight="400" fill="#1B1F24" text-anchor="middle">Codex</text>
+<path d="M40 344H1160" stroke="#DDE2E7"/>
+<text x="600" y="392" font-size="18" font-weight="500" fill="#1B1F24" text-anchor="middle">Every app joins the same room. Start a chat in one, and it shows up in the rest.</text>
+</svg>

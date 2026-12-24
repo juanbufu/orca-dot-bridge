@@ -1,70 +1,61 @@
 # orca-dot-bridge
 
-在 [Orca](https://github.com/stablyai/orca) 的聊天里直接和你的 ChatGPT dot 对话。
+**在 [Orca](https://github.com/stablyai/orca) 里直接和你的 ChatGPT dot 聊天。**
 
-Chat with your ChatGPT dot from an Orca chat. One Python file, no dependencies, no other model in between.
+中文 · [English](README.en.md)
 
-```
-Orca 聊天  <- ACP / stdio ->  orca-dot-bridge  <- HTTPS ->  ChatGPT 里 dot 的聊天室
-```
+就一个 Python 文件，不用装别的依赖。中间也没有别的模型传话，消息直接发给 dot。
 
-> **非官方项目。** 它用的是 Codex 客户端访问 dot 的同一组内部接口，没有公开文档，随时可能变动或失效。
-> 桥会以 Codex 客户端的标识发请求，只应在你自己的账号上使用，并自行确认是否符合 OpenAI 的使用条款。
-> 与 OpenAI、Orca 均无关联。
+<p align="center">
+  <img src="assets/screenshot.png" width="640" alt="在 Orca 里和 dot 聊天，右上角同时弹出 ChatGPT 通知"><br>
+  <sub>右上角是 ChatGPT 通知，下面是 Orca 里的回复，两边收到的是同一句话。</sub>
+</p>
+
+## 怎么连上的
+
+![原理图：Orca 通过桥连进 dot 的聊天室，和手机、网页、Codex 连的是同一间](assets/how-it-works.svg)
+
+dot 在 ChatGPT 里有自己的聊天室，手机、网页和 Codex 连的都是这一间，这个桥让 Orca 也连进去：
+
+1. Orca 把桥当智能体启动，两边用 ACP 协议传消息。
+2. 桥借用你电脑上 Codex 的登录进聊天室，把你的话和文件发过去。
+3. 聊天时每隔一两秒到几秒看一眼聊天室，闲久了最长 20 秒，有新消息就带回 Orca，一条一个气泡。
 
 ## 能做什么
 
-- **双向同步**：在手机、网页或 Codex 里和 dot 聊的内容，会自动出现在打开着的 Orca 聊天里；下次新开聊天，会从上次看到的地方接着补（最多显示最近 20 条）。
-- **发文件和图片**：拖进来、粘贴，或者写 `@/路径/文件` 都行，带空格的路径也支持。每条消息最多 10 个，单个不超过 30 MB。
-- **收文件和图片**：dot 发来的文件存到 `~/Downloads/dot`，聊天里给出图片或链接。
-- **不重发**：网络中断时用同一个编号确认或重试，避免 dot 收到两遍。
-- **只点表情也算回复**：dot 只回一个 👍 时，聊天里也会显示。
-- Orca 自己的后台提示（夜间记忆整理、机器人之间的邮件等）留在本机，不会发给 dot。
+- 手机上聊到一半，回到 Orca 还能看到刚才的内容，接着聊。
+- 图片和文件拖进来就能发，单个不超过 30 MB；dot 发来的文件存在 `~/Downloads/dot`。
+- 发送失败会用同一个编号重试，尽量避免断网时 dot 收到两遍。
+- 日志不记聊天内容，`.env`、`.ssh` 里的文件和 `*.pem` 这类密钥文件也不会上传。
 
 ## 安装
 
-需要 macOS（Linux 没有测试过）、Python 3.9+、已用 ChatGPT 账号登录的 Codex，以及一个已经开通的 dot。
+需要准备：macOS、Python 3.9 以上、已登录 ChatGPT 账号的 Codex，还有一个开通好的 dot。
+
+**让 agent 帮你装**，把这句话发给它就行：
+
+> 按照 https://github.com/XingjianTian/orca-dot-bridge/blob/main/AGENTS.md 帮我装好 orca-dot-bridge。
+
+**自己装**，在终端里运行：
 
 ```sh
 git clone https://github.com/XingjianTian/orca-dot-bridge.git
+mkdir -p ~/.local/bin
 install -m 755 orca-dot-bridge/orca-dot-bridge ~/.local/bin/orca-dot-bridge
 ```
 
-然后在 Orca 里挑一个你不用的 ACP 智能体，把它的启动命令改成 `~/.local/bin/orca-dot-bridge` 的完整路径，再用这个智能体新建聊天或 Bot。
+装好后打开 Orca 的「设置 → 智能体」，找一个平时不用的智能体展开，把「命令」改成 `/Users/你的用户名/.local/bin/orca-dot-bridge`，再用它新建聊天。目前实测可用的是 Qoder CLI China。
 
-更新后，已经打开的聊天要等桥进程重启才会用上新版。
+## 用之前要知道
 
-## 设置
+- 这不是 OpenAI 或 Orca 的官方项目。它走的是 Codex 访问 dot 的内部接口，也用 Codex 客户端的标识发请求，接口一变就可能失效。请只用在自己的账号上，并自行确认是否符合 OpenAI 的使用条款。
+- 你在别处发的消息，在 Orca 里会显示成引用。
+- 引用回复、点表情和「正在输入」在 Orca 里暂时用不了。
 
-都是可选的环境变量：
+## 欢迎分享
 
-| 变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `CODEX_HOME` | `~/.codex` | 从这里的 `auth.json` 读取登录信息 |
-| `ORCA_DOT_FILES_DIR` | `~/Downloads/dot` | dot 发来的文件存放位置 |
-| `ORCA_DOT_STATE_DIR` | `~/.local/share/orca-dot-bridge` | 日志和同步进度 |
+用着顺手的话，点个 Star 支持一下，或者转给身边也在用 dot 的朋友。想写文章、录视频、做教程介绍它，直接发就行，不用提前问我，带上仓库链接就好。
 
-## 隐私与安全
+遇到问题请提 [Issue](https://github.com/XingjianTian/orca-dot-bridge/issues)，想一起改也欢迎直接提 PR。改代码前先看下 [AGENTS.md](AGENTS.md)，人和 agent 都适用。
 
-- 登录信息只从 Codex 的 `auth.json` 读取，不复制、不写日志，也只发给 `chatgpt.com`。下载跳转到存储服务器时不带登录信息。
-- 日志只记运行状态，不记聊天内容和文件名。
-- 看起来像密钥或凭据的文件（`.ssh/`、`.env`、`*.pem`、`auth.json` 等）不会上传，聊天里会提示。这只是防手滑，不能代替你自己检查。
-
-## 和 Codex 里相比还差什么
-
-- 你在别处发的消息会以引用形式显示，不是你自己的气泡，因为 Orca 不接受智能体代发的用户消息。
-- dot 改写已经发出的消息时，会另起一条显示。
-- 不能在 Orca 里引用回复或给 dot 点表情，也看不到「正在输入」。
-- dot 发来的自动化等卡片只有文字提示，要到 ChatGPT 或 Codex 里看。
-
-## 测试
-
-```sh
-python3 -m unittest discover tests
-```
-
-测试用假的聊天室，不联网、不需要登录。
-
-## 许可
-
-[MIT](LICENSE)
+[MIT 许可](LICENSE)
