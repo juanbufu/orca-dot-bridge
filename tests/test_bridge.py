@@ -188,13 +188,37 @@ class SyncTests(BridgeCase):
         session.sync()
         self.assertEqual(self.bubbles(), ["Thinking", "（dot 改了一条消息）\n\nThe answer is 4"])
 
-    def test_messages_from_other_devices_show_both_sides_in_order(self):
+    def test_plain_text_from_other_devices_is_not_quoted_but_dot_reply_shows(self):
         session = self.session()
         session.sync()
         self.room.add("me", "from phone")
         self.room.add("dot", "reply to phone")
         session.sync()
-        self.assertEqual(self.bubbles(), ["**你在别处说：**\n\n> from phone", "reply to phone"])
+        self.assertEqual(self.bubbles(), ["reply to phone"])
+
+    def test_elsewhere_files_and_call_summaries_are_labeled_cleanly(self):
+        session = self.session()
+        session.sync()
+        self.room.add("me", "", [{"type": "file", "file_id": "f1", "file": {"name": "IMG_9286.png"}}])
+        self.room.add("me", "摘要内容", [{"type": "call", "call_id": "c1"}])
+        session.sync()
+        self.assertEqual(self.bubbles(), [
+            "**你在其他设备发来的附件：**\n\n- IMG_9286.png",
+            "**你在手机上的语音通话摘要：**\n\n> 摘要内容",
+        ])
+
+    def test_elsewhere_messages_never_land_in_an_active_turn(self):
+        session = self.session()
+        session.sync()
+        self.room.add("me", "", [{"type": "file", "file_id": "f1", "file": {"name": "before.png"}}])
+        self.room.replies = [lambda m: (
+            self.room.add("me", "摘要", [{"type": "call"}]),
+            self.room.add("dot", "dot answer"),
+        )]
+        self.turn(session, "from orca")
+        self.assertEqual(self.bubbles(), ["dot answer"])
+        session.sync()
+        self.assertEqual(self.bubbles(), ["dot answer"])
 
     def test_next_chat_catches_up_from_where_the_last_one_stopped(self):
         self.room.replies = [lambda m: self.room.add("dot", "hi")]

@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 BASE_URL = "https://chatgpt.com/backend-api"
 
 AUTH_PATH = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "auth.json")
@@ -677,7 +677,7 @@ class Session:
         if sender == room.human_id:
             if mid not in self.seen:
                 self.seen[mid] = message_text(message)
-                if message.get("request_id") not in self.own_requests:
+                if not self.turn_active and message.get("request_id") not in self.own_requests:
                     self.show_from_elsewhere(message)
             self.show_reactions(room, message)
             return
@@ -708,11 +708,23 @@ class Session:
             self.unread = message.get("created_at")
 
     def show_from_elsewhere(self, message):
-        lines = message_text(message).strip().splitlines()
-        lines += ["📎 %s" % attachment_name(a) for a in message_attachments(message)]
-        if lines:
-            quoted = "\n".join("> " + line for line in lines)
-            emit(self.id, "**你在别处说：**\n\n" + quoted, "elsewhere-" + message["id"])
+        attachments = message_attachments(message)
+        files = [a for a in attachments if a.get("type") != "call"]
+        calls = [a for a in attachments if a.get("type") == "call"]
+        text = message_text(message).strip()
+        quoted = "\n".join("> " + line for line in text.splitlines())
+        bubbles = []
+        if files:
+            names = "\n".join("- " + attachment_name(a) for a in files)
+            body = "**你在其他设备发来的附件：**\n\n" + names
+            if quoted:
+                body += "\n\n" + quoted
+            bubbles.append(body)
+        elif calls:
+            body = "**你在手机上的语音通话摘要：**\n\n" + quoted if quoted else "（你在手机上进行了一段语音通话）"
+            bubbles.append(body)
+        for body in bubbles:
+            emit(self.id, body, "elsewhere-" + message["id"])
             self.last_activity = time.time()
 
     def show_reactions(self, room, message):

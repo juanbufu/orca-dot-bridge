@@ -49,7 +49,7 @@ Then open Settings → Agents in Orca, expand an agent you don't use, set its co
 ## Good to know
 
 - This is not an official OpenAI or Orca project. It uses the same internal endpoints as Codex to reach your dot and identifies itself as the Codex client. It can stop working whenever those change. Use it only with your own account, and check that this fits OpenAI's terms.
-- Messages you send from other apps show up in Orca as quotes.
+- Plain text you send from other apps is not quoted into Orca anymore. Files/images and phone call summaries from other devices get a clear label (call summaries no longer show up as a 📎 file), and are only synced between turns so they never land above dot's reply in an active turn.
 - Quoted replies, reactions and typing indicators don't work from Orca yet.
 
 ## Spread the word
