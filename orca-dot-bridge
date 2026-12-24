@@ -1,0 +1,1008 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""orca-dot-bridge: chat with your ChatGPT dot from an Orca chat.
+
+Orca starts this script as an ACP agent (JSON-RPC over stdio). It signs in with
+the local Codex login and relays messages, files and images between the Orca chat
+and the dot's own messaging room. No other model sits in between.
+"""
+
+import base64
+import binascii
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timedelta, timezone
+
+VERSION = "2.0.0"
+BASE_URL = "https://chatgpt.com/backend-api"
+
+AUTH_PATH = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "auth.json")
+STATE_DIR = os.path.expanduser(os.environ.get("ORCA_DOT_STATE_DIR") or "~/.local/share/orca-dot-bridge")
+FILES_DIR = os.path.expanduser(os.environ.get("ORCA_DOT_FILES_DIR") or "~/Downloads/dot")
+
+TURN_POLL_SECS = 1.2
+QUIET_AFTER_REPLY_SECS = 6.0
+NO_REPLY_TIMEOUT_SECS = 45.0
+MAX_TURN_SECS = 240.0
+
+PAGE_SIZE = 20
+MAX_CATCH_UP_PAGES = 5
+MAX_CATCH_UP_SHOWN = 20
+
+MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_ATTACHMENTS = 10
+MAX_INLINE_BYTES = 150_000
+
+for _ext, _type in ((".md", "text/markdown"), (".heic", "image/heic"), (".heif", "image/heif"), (".webp", "image/webp")):
+    mimetypes.add_type(_type, _ext)
+
+
+# --- small helpers ---------------------------------------------------------
+
+_log_lock = threading.Lock()
+
+
+def log(message):
+    """Operational log only: never message text, file names or credentials."""
+    try:
+        with _log_lock:
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            path = os.path.join(STATE_DIR, "bridge.log")
+            if os.path.exists(path) and os.path.getsize(path) > 2_000_000:
+                os.replace(path, path + ".1")
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
+    except Exception:
+        pass
+
+
+_TS_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$")
+
+
+def parse_ts(value):
+    """ISO timestamp -> integer microseconds, so comparisons never depend on formatting."""
+    m = _TS_RE.match(value or "")
+    if not m:
+        return 0
+    moment = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    zone = m.group(3)
+    if zone and zone != "Z":
+        offset = timedelta(hours=int(zone[1:3]), minutes=int(zone[-2:]))
+        moment += offset if zone[0] == "-" else -offset
+    return int(moment.timestamp()) * 1_000_000 + int(((m.group(2) or "") + "000000")[:6])
+
+
+def human_size(size):
+    return "%.1f MB" % (size / 1048576.0) if size >= 1048576 else "%d KB" % max(1, size // 1024)
+
+
+# --- HTTP ------------------------------------------------------------------
+
+class ApiError(RuntimeError):
+    """status is 0 when the request never got an HTTP answer."""
+
+    def __init__(self, status, message=""):
+        super().__init__(message or ("HTTP %d" % status))
+        self.status = status
+
+
+def explain(error):
+    status = getattr(error, "status", None)
+    if status == 401:
+        return "ChatGPT 登录已过期，打开一次 Codex 刷新登录后再试"
+    if status in (403, 404, 410):
+        return "暂时访问不到 dot 的聊天室（HTTP %d）" % status
+    if status == 429:
+        return "请求太频繁，被 ChatGPT 限流了，稍等一会儿再试"
+    if status == 0:
+        return "网络连不上 ChatGPT"
+    return str(error)[:160]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would forward the Authorization header to the redirect target."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+def http(method, url, headers=None, data=None, timeout=20, limit=None):
+    """One request. Returns the body, or raises ApiError (redirects carry .location)."""
+    request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with _opener.open(request, timeout=timeout) as response:
+            body = response.read() if limit is None else response.read(limit + 1)
+    except urllib.error.HTTPError as e:
+        error = ApiError(e.code)
+        error.location = e.headers.get("Location") if e.headers else None
+        e.close()
+        raise error
+    except Exception as e:
+        raise ApiError(0, "%s" % (getattr(e, "reason", None) or type(e).__name__))
+    if limit is not None and len(body) > limit:
+        raise ApiError(413, "文件超过 %s" % human_size(limit))
+    return body
+
+
+def auth_headers():
+    try:
+        with open(AUTH_PATH, encoding="utf-8") as f:
+            tokens = json.load(f).get("tokens") or {}
+    except (OSError, ValueError):
+        raise ApiError(401, "读不到 Codex 登录信息")
+    if not tokens.get("access_token"):
+        raise ApiError(401, "Codex 还没有登录 ChatGPT")
+    return {
+        "Authorization": "Bearer " + tokens["access_token"],
+        "chatgpt-account-id": tokens.get("account_id") or "",
+        "originator": "codex_cli_rs",
+        "User-Agent": "codex_cli_rs/0.180.0",
+        "Accept": "application/json",
+    }
+
+
+def authed(method, url, data=None, content_type=None, timeout=20, limit=None):
+    headers = auth_headers()
+    if content_type:
+        headers["Content-Type"] = content_type
+    try:
+        return http(method, url, headers, data, timeout, limit)
+    except ApiError as e:
+        if e.status != 401:
+            raise
+        # Codex may have refreshed the login between our read and this request.
+        fresh = auth_headers()
+        if fresh["Authorization"] == headers["Authorization"]:
+            raise
+        headers.update(fresh)
+        return http(method, url, headers, data, timeout, limit)
+
+
+def api(method, path, body=None, timeout=20):
+    data = None if body is None else json.dumps(body).encode("ascii")
+    raw = authed(method, BASE_URL + path, data, "application/json" if data else None, timeout)
+    try:
+        return json.loads(raw.decode("utf-8")) if raw.strip() else {}
+    except ValueError:
+        raise ApiError(502, "ChatGPT 返回了看不懂的内容")
+
+
+# --- the dot's messaging room ----------------------------------------------
+
+def classify_download(link):
+    """Return ("content"|"storage", url), or None for hosts we should not contact.
+
+    Credentials only ever go to the content endpoint on BASE_URL.
+    """
+    if not link or link.startswith("//") or "\\" in link:
+        return None
+    url = urllib.parse.urlsplit(urllib.parse.urljoin(BASE_URL + "/", link))
+    if url.scheme != "https" or url.username or url.password or url.port:
+        return None
+    host = url.hostname or ""
+    if host == "chatgpt.com":
+        path = url.path
+        for prefix in ("/backend-api", "/__codex-api"):
+            if path.startswith(prefix + "/"):
+                path = path[len(prefix):]
+                break
+        if path.rstrip("/") in ("/estuary/content", "/estuary/decryption_proxy") or re.match(
+            r"^/estuary/public_content/enc/[A-Za-z0-9_-]+$", path
+        ):
+            return "content", BASE_URL + path + ("?" + url.query if url.query else "")
+        return None
+    if host.endswith(".oaiusercontent.com") or host.endswith(".blob.core.windows.net"):
+        return "storage", url.geturl()
+    return None
+
+
+class Room:
+    def __init__(self, room_id, dot_id, human_id):
+        self.id = room_id
+        self.dot_id = dot_id
+        self.human_id = human_id
+        self.path = "/messaging/rooms/%s" % room_id
+
+    @classmethod
+    def open(cls):
+        primary = api("GET", "/tbo/primary")
+        profile = primary.get("profile") or {}
+        room_id = profile.get("messaging_room_id") or (primary.get("selection") or {}).get("messaging_room_id")
+        if not room_id:
+            raise ApiError(404, "这个 ChatGPT 账号还没有 dot")
+        room_id = urllib.parse.quote(str(room_id), safe="")
+        room = api("GET", "/messaging/rooms/%s" % room_id)
+        members = [m for m in room.get("members") or [] if m.get("account_user_id")]
+        dots = [m["account_user_id"] for m in members if m.get("aeon_id") and m.get("aeon_id") == profile.get("id")]
+        dots = dots or [m["account_user_id"] for m in members if m["account_user_id"].startswith("calpico-member-")]
+        humans = [m["account_user_id"] for m in members if not m.get("aeon_id")]
+        human = room.get("creator_account_user_id") or (humans[0] if humans else "")
+        if not dots or not human or dots[0] == human:
+            raise ApiError(404, "没认出 dot 聊天室里的成员")
+        return cls(room_id, dots[0], human)
+
+    def page(self, before=None):
+        query = {"limit": PAGE_SIZE}
+        if before:
+            query["before"] = before
+        items = api("GET", "%s/messages?%s" % (self.path, urllib.parse.urlencode(query))).get("items") or []
+        return sorted((m for m in items if m.get("id")), key=lambda m: parse_ts(m.get("created_at")))
+
+    def send(self, text, file_ids, request_id):
+        """Post once. A lost acknowledgement is recovered by request_id, never by posting a second copy."""
+        body = {
+            "content": {"text": text, "attachments": [{"type": "file", "file_id": f} for f in file_ids]},
+            "request_id": request_id,
+            "idempotency_token": request_id,
+        }
+        for attempt in range(2):
+            try:
+                message = api("POST", self.path + "/messages", body, timeout=30)
+                if message.get("id"):
+                    return message
+                error = ApiError(502, "ChatGPT 没有确认收到这条消息")
+            except ApiError as e:
+                if e.status not in (0, 408) and e.status < 500:
+                    raise
+                error = e
+            time.sleep(1.0)
+            try:
+                for message in self.page():
+                    if message.get("request_id") == request_id:
+                        return message
+            except ApiError:
+                pass
+        raise error
+
+    def upload(self, name, data):
+        name = re.sub(r"[\x00-\x1f\x7f]", "_", name)
+        if len(name) > 128:
+            stem, ext = os.path.splitext(name)
+            name = stem[: 128 - len(ext[:16])] + ext[:16]
+        boundary = uuid.uuid4().hex
+        head = '--%s\r\nContent-Disposition: form-data; name="file"; filename="%s"\r\nContent-Type: %s\r\n\r\n' % (
+            boundary,
+            name.replace("\\", "\\\\").replace('"', '\\"'),
+            mimetypes.guess_type(name)[0] or "application/octet-stream",
+        )
+        body = head.encode("utf-8", "replace") + data + ("\r\n--%s--\r\n" % boundary).encode("ascii")
+        raw = authed("POST", BASE_URL + self.path + "/files", body, "multipart/form-data; boundary=" + boundary, 180)
+        reply = json.loads(raw.decode("utf-8"))
+        file_id = reply.get("id") or reply.get("file_id")
+        if not file_id:
+            raise ApiError(502, "上传后没有拿到文件编号")
+        return file_id
+
+    def download(self, file_id):
+        """Return (name, mime type, bytes) of a file attached in this room."""
+        info = api("GET", "%s/files/%s" % (self.path, urllib.parse.quote(str(file_id), safe="")))
+        target = classify_download(info.get("download_url"))
+        for _ in range(3):
+            if target is None:
+                raise ApiError(502, "下载地址不在允许的范围内")
+            kind, url = target
+            try:
+                if kind == "content":
+                    data = authed("GET", url, timeout=60, limit=MAX_DOWNLOAD_BYTES)
+                else:
+                    data = http("GET", url, timeout=60, limit=MAX_DOWNLOAD_BYTES)
+                return info.get("name") or "", info.get("mime_type") or "", data
+            except ApiError as e:
+                if e.status not in (301, 302, 303, 307, 308):
+                    raise
+                target = classify_download(e.location)
+        raise ApiError(502, "下载地址跳转次数太多")
+
+    def mark_read(self, created_at):
+        api("POST", self.path + "/read", {"last_read_at": created_at})
+
+
+_room = None
+_room_lock = threading.Lock()
+
+
+def current_room():
+    global _room
+    with _room_lock:
+        if _room is None:
+            _room = Room.open()
+        return _room
+
+
+def forget_room():
+    global _room
+    with _room_lock:
+        _room = None
+
+
+# --- which messages were already shown (shared by all chats) ----------------
+
+_cursor_lock = threading.Lock()
+
+
+def _cursor_path():
+    return os.path.join(STATE_DIR, "state.json")
+
+
+def load_cursor(room_id):
+    try:
+        with open(_cursor_path(), encoding="utf-8") as f:
+            value = json.load(f)["last_shown"][room_id]
+        return value if isinstance(value, int) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_cursor(room_id, ts):
+    with _cursor_lock:
+        if ts <= (load_cursor(room_id) or 0):
+            return
+        try:
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            temp = "%s.%d.tmp" % (_cursor_path(), os.getpid())
+            with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump({"last_shown": {room_id: ts}}, f)
+            os.replace(temp, _cursor_path())
+        except OSError as e:
+            log("cannot save cursor: %s" % type(e).__name__)
+
+
+# --- ACP output ------------------------------------------------------------
+
+_stdout_lock = threading.Lock()
+
+
+def send(obj):
+    # ASCII output: a raw U+2028 or lone surrogate in a message would break the line framing.
+    line = json.dumps(obj) + "\n"
+    try:
+        with _stdout_lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    except (BrokenPipeError, ValueError):
+        os._exit(0)
+
+
+def respond(request_id, result):
+    send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+def respond_error(request_id, code, message):
+    send({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+
+def emit(session_id, text, message_id):
+    """Each messageId is its own bubble in Orca; without one, late text sticks to the previous bubble."""
+    if text:
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": message_id,
+                    "content": {"type": "text", "text": text},
+                },
+            },
+        })
+
+
+# --- reading an Orca prompt -------------------------------------------------
+
+KICKOFF_RE = re.compile(r"^Orca: you were just created\.\s*Start your first-run setup\.?\s*$")
+WRAPPER_RE = re.compile(r"^\[Orca(?::| rules update\b| [a-z][a-z ]{0,40}:)")
+RULES_END_MARK = "Explain a feature when it comes up."
+
+
+def strip_orca_wrappers(text):
+    """Drop the context blocks Orca puts in front of what the user typed."""
+    text = text.strip()
+    for _ in range(20):
+        if KICKOFF_RE.match(text):
+            return ""
+        if not WRAPPER_RE.match(text):
+            break
+        end = text.find(RULES_END_MARK, 0, 20000)
+        if end != -1:
+            text = text[end + len(RULES_END_MARK):].lstrip()
+            continue
+        fence = text.find("\n<<<\n", 0, 2000)
+        close = text.find("\n>>>", fence + 5) if fence != -1 else -1
+        if close != -1:
+            text = text[close + 4:].lstrip()
+            continue
+        line, _, rest = text.partition("\n")
+        if not line.rstrip().endswith("]"):
+            break
+        text = rest.lstrip()
+    return text.strip()
+
+
+def is_internal_prompt(raw):
+    """Orca's own background and agent mail: not something the user said to the dot."""
+    return (
+        "Orca started this background run" in raw[:1200]
+        or raw.startswith("──── From:")
+        or "[Agent mail." in raw[:600]
+    )
+
+
+def is_tidy_up(raw):
+    return raw.startswith("Tidy-up:") and ("tidy your memory" in raw[:200] or len(raw) > 1500)
+
+
+SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
+SECRET_NAME_RE = re.compile(
+    r"^(\.env(\..+)?|\.netrc|\.npmrc|\.pypirc|auth\.json|credentials(\.json)?"
+    r"|id_(rsa|dsa|ecdsa|ed25519)|.+\.(pem|p12|pfx|keychain|keychain-db))$",
+    re.I,
+)
+
+
+def looks_secret(path):
+    real = os.path.realpath(path)
+    return any(
+        SECRET_NAME_RE.match(os.path.basename(p)) or SECRET_DIRS.intersection(p.split(os.sep)) for p in (path, real)
+    )
+
+
+# Orca writes attachments as @"/path with spaces/file"; people also type @/path/file.
+MENTION_RE = re.compile(r'@"((?:[^"\\\n]|\\.)+)"|(?:(?<=\s)|(?<![^\n]))@((?:/|~/)[^\s"]+)')
+CJK_STOP_RE = re.compile(r"[，。；：！？、）】》”’]")
+
+
+def mentioned_path(match):
+    """Return (existing file path or None, text left over after an unquoted path)."""
+    if match.group(1) is not None:
+        path = os.path.expanduser(re.sub(r"\\(.)", r"\1", match.group(1)))
+        return (os.path.normpath(path) if os.path.isabs(path) and os.path.isfile(path) else None), ""
+    raw = match.group(2)
+    for candidate in (raw, CJK_STOP_RE.split(raw)[0], CJK_STOP_RE.split(raw)[0].rstrip(".,;:!?)]}'*`")):
+        path = os.path.expanduser(candidate)
+        if candidate and os.path.isfile(path):
+            return os.path.normpath(path), raw[len(candidate):]
+    return None, ""
+
+
+class Prompt:
+    def __init__(self):
+        self.text = ""
+        self.paths = []
+        self.images = []  # (name, bytes)
+        self.problems = []
+
+    def add_path(self, path):
+        if looks_secret(path):
+            self.problems.append("没有发送《%s》：看起来是密钥或登录凭据" % os.path.basename(path))
+        elif path not in self.paths:
+            self.paths.append(path)
+
+
+def read_prompt(blocks):
+    prompt = Prompt()
+    texts = []
+    linked = {}
+
+    for block in blocks:
+        kind = block.get("type")
+        if kind == "resource_link":
+            uri = block.get("uri") if isinstance(block.get("uri"), str) else ""
+            parts = urllib.parse.urlsplit(uri)
+            name = block.get("name") if isinstance(block.get("name"), str) else ""
+            if parts.scheme == "file":
+                path = os.path.normpath(urllib.parse.unquote(parts.path))
+                if os.path.isfile(path):
+                    prompt.add_path(path)
+                    linked[name] = os.path.basename(path)
+                else:
+                    prompt.problems.append("没找到文件《%s》" % os.path.basename(path))
+            elif uri:
+                texts.append("%s %s" % (name, uri) if name and name != uri else uri)
+        elif kind == "resource":
+            resource = block.get("resource") if isinstance(block.get("resource"), dict) else {}
+            name = os.path.basename(urllib.parse.unquote(urllib.parse.urlsplit(resource.get("uri") or "").path))
+            if isinstance(resource.get("text"), str) and resource["text"]:
+                # Quoted content, so @paths inside it are not the user's attachments.
+                texts.append("【附件：%s】\n%s" % (name or "attachment.txt", resource["text"]))
+        elif kind == "image" and isinstance(block.get("data"), str):
+            try:
+                data = base64.b64decode(block["data"], validate=True)
+            except (binascii.Error, ValueError):
+                prompt.problems.append("有一张图片读不出来，没有发送")
+                continue
+            ext = {"image/jpeg": ".jpg"}.get(block.get("mimeType")) or mimetypes.guess_extension(
+                block.get("mimeType") or ""
+            )
+            prompt.images.append(("image-%d%s" % (len(prompt.images) + 1, ext or ".png"), data))
+
+    def replace(match):
+        path, rest = mentioned_path(match)
+        if path is None:
+            return match.group(0)
+        prompt.add_path(path)
+        # The file travels as an attachment, so dot does not need the local path.
+        start = match.string.rfind("\n", 0, match.start()) + 1
+        end = match.string.find("\n", match.end())
+        alone = not (match.string[start:match.start()] + match.string[match.end():end if end != -1 else None]).strip()
+        return rest if alone else "《%s》%s" % (os.path.basename(path), rest)
+
+    typed = []
+    for block in blocks:
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            text = strip_orca_wrappers(block["text"])
+            for name, base in linked.items():
+                if name:
+                    text = text.replace('@"%s"' % name, "《%s》" % base)
+                    text = re.sub(r"(?<!\S)@%s(?![\w/.-])" % re.escape(name), lambda _: "《%s》" % base, text)
+            text = MENTION_RE.sub(replace, text)
+            if text.strip():
+                typed.append(text.strip())
+    prompt.text = re.sub(r"\n{3,}", "\n\n", "\n".join(typed + texts)).strip()
+    return prompt
+
+
+# --- one Orca chat ----------------------------------------------------------
+
+def message_text(message):
+    content = message.get("content")
+    text = content.get("text") if isinstance(content, dict) else None
+    return text if isinstance(text, str) else ""
+
+
+def message_attachments(message):
+    content = message.get("content")
+    items = content.get("attachments") if isinstance(content, dict) else None
+    return [a for a in items or [] if isinstance(a, dict)]
+
+
+def attachment_name(attachment):
+    info = attachment.get("file") if isinstance(attachment.get("file"), dict) else {}
+    return info.get("name") or attachment.get("title") or attachment.get("url") or "文件"
+
+
+def save_download(name, mime, data):
+    name = re.sub(r'[\x00-\x1f\x7f/\\:*?"<>|]', "_", name).strip().lstrip(".") or "file"
+    stem, ext = os.path.splitext(name)
+    if not ext:
+        ext = mimetypes.guess_extension(mime.split(";")[0].strip()) or ""
+    while len((stem + ext).encode("utf-8")) > 200 and stem:
+        stem = stem[:-1]
+    os.makedirs(FILES_DIR, exist_ok=True)
+    for n in range(1, 1000):
+        path = os.path.join(FILES_DIR, "%s%s%s" % (stem, "-%d" % n if n > 1 else "", ext))
+        try:
+            with open(path, "xb") as f:
+                f.write(data)
+            return path
+        except FileExistsError:
+            if os.path.isfile(path) and os.path.getsize(path) == len(data):
+                with open(path, "rb") as f:
+                    if f.read() == data:
+                        return path
+    raise OSError("同名文件太多")
+
+
+def markdown_link(name, path, image=False):
+    target = re.sub(r"[\s()<>%#?]", lambda m: urllib.parse.quote(m.group(0)), path)
+    return "%s[%s](%s)" % ("!" if image else "", re.sub(r"[\[\]\\\n]", " ", name), target)
+
+
+class Session:
+    def __init__(self, session_id, cwd=""):
+        self.id = session_id
+        self.cwd = cwd
+        self.turn_lock = threading.Lock()
+        self.sync_lock = threading.RLock()
+        self.cancels = set()
+        self.closed = threading.Event()
+        self.turn_active = False
+        self.used = False  # the user has sent something from this chat
+        self.last_activity = time.time()
+
+        self.baseline = None  # messages up to here were shown before this chat
+        self.newest = 0
+        self.seen = {}  # message id -> text already shown
+        self.edits = {}
+        self.shown_files = set()
+        self.shown_reactions = set()
+        self.own_requests = set()
+        self.dot_updates = 0
+        self.unread = None  # created_at of the newest dot message not yet marked read
+
+    # -- room -> Orca
+
+    def notice(self, text):
+        emit(self.id, "（%s）" % text, "notice-" + uuid.uuid4().hex)
+
+    def sync(self):
+        """Show everything new in the room, oldest first."""
+        with self.sync_lock:
+            room = current_room()
+            try:
+                items = room.page()
+                if self.baseline is None:
+                    self.baseline = load_cursor(room.id)
+                if self.baseline is None:
+                    # First run ever: start from now instead of replaying history.
+                    self.baseline = max([parse_ts(m.get("created_at")) for m in items] or [0])
+                for _ in range(MAX_CATCH_UP_PAGES - 1):
+                    if not items or items[0]["id"] in self.seen or parse_ts(items[0].get("created_at")) <= self.baseline:
+                        break
+                    older = room.page(before=items[0]["id"])
+                    if not older:
+                        break
+                    items = older + items
+            except ApiError as e:
+                if e.status in (403, 404, 410):
+                    forget_room()
+                raise
+
+            items = [m for m in items if parse_ts(m.get("created_at")) > self.baseline]
+            fresh = [m for m in items if m["id"] not in self.seen]
+            hidden = {m["id"] for m in fresh[:-MAX_CATCH_UP_SHOWN]}
+            if hidden:
+                self.notice("还有 %d 条更早的消息没有显示，可以在 ChatGPT 里看" % len(hidden))
+            for message in items:
+                if message["id"] in hidden:
+                    self.seen[message["id"]] = message_text(message)
+                    self.shown_files.update((message["id"], i) for i in range(len(message_attachments(message))))
+                else:
+                    self.show(room, message)
+                self.newest = max(self.newest, parse_ts(message.get("created_at")))
+            if self.used and self.newest:
+                save_cursor(room.id, self.newest)
+
+    def show(self, room, message):
+        mid = message["id"]
+        sender = message.get("account_user_id")
+        if message.get("deleted_at") or message.get("role") != "user" or sender not in (room.dot_id, room.human_id):
+            self.seen.setdefault(mid, "")
+            return
+        if sender == room.human_id:
+            if mid not in self.seen:
+                self.seen[mid] = message_text(message)
+                if message.get("request_id") not in self.own_requests:
+                    self.show_from_elsewhere(message)
+            self.show_reactions(room, message)
+            return
+
+        text, before = message_text(message), self.seen.get(mid)
+        updated = False
+        if before is None or text.startswith(before):
+            piece = text[len(before or ""):]
+            emit(self.id, piece, mid if mid not in self.edits else "%s-edit-%d" % (mid, self.edits[mid]))
+            self.seen[mid] = text
+            updated = bool(piece)
+        elif text.strip() != before.strip() and not before.startswith(text):
+            # Orca can only append to a bubble, so a rewritten message gets a new one.
+            self.edits[mid] = self.edits.get(mid, 0) + 1
+            emit(self.id, "（dot 改了一条消息）\n\n" + text, "%s-edit-%d" % (mid, self.edits[mid]))
+            self.seen[mid] = text
+            updated = True
+        for index, attachment in enumerate(message_attachments(message)):
+            if (mid, index) not in self.shown_files:
+                self.shown_files.add((mid, index))
+                line = self.describe_attachment(room, attachment, text)
+                if line:
+                    emit(self.id, ("\n\n" if text else "") + line + "\n", mid)
+                    updated = True
+        if updated:
+            self.dot_updates += 1
+            self.last_activity = time.time()
+            self.unread = message.get("created_at")
+
+    def show_from_elsewhere(self, message):
+        lines = message_text(message).strip().splitlines()
+        lines += ["📎 %s" % attachment_name(a) for a in message_attachments(message)]
+        if lines:
+            quoted = "\n".join("> " + line for line in lines)
+            emit(self.id, "**你在别处说：**\n\n" + quoted, "elsewhere-" + message["id"])
+            self.last_activity = time.time()
+
+    def show_reactions(self, room, message):
+        reactions = message.get("reactions")
+        for key, value in (reactions.items() if isinstance(reactions, dict) else ()):
+            emoji = value if key == room.dot_id else key if value == room.dot_id else None
+            if isinstance(emoji, str) and (message["id"], emoji) not in self.shown_reactions:
+                self.shown_reactions.add((message["id"], emoji))
+                emit(self.id, "（dot 回应了 %s）" % emoji, "reaction-%s-%d" % (message["id"], len(self.shown_reactions)))
+                self.dot_updates += 1
+
+    def describe_attachment(self, room, attachment, text):
+        kind = attachment.get("type")
+        if kind == "file" and attachment.get("file_id"):
+            try:
+                name, mime, data = room.download(attachment["file_id"])
+                path = save_download(name or attachment_name(attachment), mime, data)
+                return markdown_link(os.path.basename(path), path, image=mime.lower().startswith("image/"))
+            except (ApiError, OSError, ValueError) as e:
+                log("download failed: %s" % type(e).__name__)
+                return "（dot 发来《%s》，但没下载成功：%s。可以在 ChatGPT 里打开）" % (attachment_name(attachment), explain(e))
+        if kind == "link":
+            url = attachment.get("url")
+            if not isinstance(url, str) or url in text or not url.startswith(("https://", "http://")):
+                return ""
+            return markdown_link(attachment_name(attachment), url).replace("%3F", "?").replace("%23", "#").replace("%25", "%")
+        return "（dot 发来一张这里显示不了的卡片，可以在 ChatGPT 或 Codex 里看）"
+
+    def follow(self):
+        """Between turns, keep the chat in step with the room."""
+        failures = 0
+        while not self.closed.is_set():
+            if not self.turn_active:
+                try:
+                    self.sync()
+                    failures = 0
+                except Exception as e:
+                    failures += 1
+                    if failures in (1, 10):
+                        log("idle sync failed: %s %s" % (type(e).__name__, getattr(e, "status", "")))
+            idle = time.time() - self.last_activity
+            delay = 3 if idle < 120 else 8 if idle < 1800 else 20
+            self.closed.wait(min(120, delay * 2 ** min(failures, 6)))
+
+    def mark_read(self):
+        # Only around a turn, when the user is really here; otherwise phones would lose their unread badge.
+        at, self.unread = self.unread, None
+        if at:
+            try:
+                current_room().mark_read(at)
+            except ApiError as e:
+                log("mark read failed: %d" % e.status)
+
+    # -- Orca -> room
+
+    def cancel(self):
+        for event in list(self.cancels):
+            event.set()
+
+    def run_turn(self, blocks, cancel):
+        with self.turn_lock:
+            self.turn_active = True
+            self.used = True
+            try:
+                return self.take_turn(blocks, cancel)
+            except Exception as e:
+                log("turn failed: %s %s" % (type(e).__name__, getattr(e, "status", "")))
+                self.notice("没能发给 dot：%s" % explain(e))
+                return "end_turn"
+            finally:
+                self.last_activity = time.time()
+                self.turn_active = False
+                self.cancels.discard(cancel)
+
+    def take_turn(self, blocks, cancel):
+        try:
+            self.sync()
+            self.mark_read()
+        except ApiError as e:
+            log("sync before sending failed: %d" % e.status)
+        prompt = read_prompt(blocks)
+        text, file_ids = self.upload_all(prompt, cancel)
+        if prompt.problems:
+            self.notice("；".join(prompt.problems))
+        if cancel.is_set():
+            return "cancelled"
+        if not text and not file_ids:
+            return "end_turn"
+
+        room = current_room()
+        request_id = str(uuid.uuid4())
+        self.own_requests.add(request_id)
+        updates = self.dot_updates
+        sent = room.send(text, file_ids, request_id)
+        with self.sync_lock:
+            self.seen[sent["id"]] = text
+            if self.baseline is None:
+                self.baseline = parse_ts(sent.get("created_at"))
+
+        started = last_change = time.time()
+        replied, error = False, None
+        while not cancel.wait(TURN_POLL_SECS):
+            try:
+                self.sync()
+                error = None
+            except ApiError as e:
+                error = e
+            now = time.time()
+            if self.dot_updates != updates:
+                updates, replied, last_change = self.dot_updates, True, now
+            if replied and now - last_change >= QUIET_AFTER_REPLY_SECS:
+                break
+            if not replied and now - started >= NO_REPLY_TIMEOUT_SECS:
+                # follow() shows the reply whenever it arrives.
+                if error:
+                    self.notice("消息已发出，但暂时收不到回复：%s" % explain(error))
+                break
+            if now - started >= MAX_TURN_SECS:
+                break
+        else:
+            return "cancelled"
+        self.mark_read()
+        log("turn done replied=%s files=%d %.1fs" % (replied, len(file_ids), time.time() - started))
+        return "end_turn"
+
+    def upload_all(self, prompt, cancel):
+        text, file_ids, digests = prompt.text, [], set()
+        sources = [(name, None, data) for name, data in prompt.images]
+        sources += [(os.path.basename(path), path, None) for path in prompt.paths]
+        for name, path, data in sources:
+            if cancel.is_set():
+                break
+            try:
+                if data is None:
+                    size = os.path.getsize(path)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise ApiError(413, "超过 %s 的上传上限" % human_size(MAX_UPLOAD_BYTES))
+                    with open(path, "rb") as f:
+                        data = f.read()
+                digest = hashlib.sha256(data).digest()
+                if digest in digests:
+                    continue
+                if len(file_ids) >= MAX_ATTACHMENTS:
+                    prompt.problems.append("一次最多发 %d 个附件，《%s》没有发送" % (MAX_ATTACHMENTS, name))
+                    continue
+                file_ids.append(current_room().upload(name, data))
+                digests.add(digest)
+            except (ApiError, OSError, ValueError) as e:
+                log("upload failed: %s %s" % (type(e).__name__, getattr(e, "status", "")))
+                extra = self.without_upload(name, path, data)
+                prompt.problems.append(
+                    "《%s》没有传上去（%s）%s" % (name, explain(e), "，已改为%s" % extra[0] if extra else "")
+                )
+                if extra:
+                    text = (text + "\n\n" + extra[1]).strip()
+        return text, file_ids
+
+    @staticmethod
+    def without_upload(name, path, data):
+        """What dot can still use when an upload fails: (what we did, text to add)."""
+        if data is not None and len(data) <= MAX_INLINE_BYTES:
+            try:
+                return "直接贴正文", "【附件：%s】\n%s" % (name, data.decode("utf-8"))
+            except UnicodeDecodeError:
+                pass
+        if path:
+            return "告诉 dot 本机路径", "【附件：%s】没有上传成功，文件在用户电脑上的 %s" % (name, path)
+        return None
+
+
+# --- ACP input --------------------------------------------------------------
+
+sessions = {}
+sessions_lock = threading.Lock()
+
+
+def get_session(session_id, cwd=""):
+    with sessions_lock:
+        session = sessions.get(session_id)
+        if session is None:
+            session = sessions[session_id] = Session(session_id, cwd)
+            threading.Thread(target=session.follow, daemon=True).start()
+        return session
+
+
+def echo_memory(session):
+    """Answer Orca's nightly memory tidy-up with the unchanged file, so dot never sees it.
+
+    If the file cannot be read, say nothing: a made-up reply could overwrite it.
+    """
+    try:
+        with open(os.path.join(session.cwd, "MEMORY.md"), encoding="utf-8") as f:
+            memory = f.read().strip()
+    except (OSError, ValueError):
+        return
+    if session.cwd and memory:
+        emit(session.id, "BEGIN MEMORY.md\n%s\nEND MEMORY.md\n" % memory, "memory-" + uuid.uuid4().hex)
+
+
+def handle_prompt(request_id, params):
+    session = get_session(params.get("sessionId"), params.get("cwd") or "")
+    blocks = [b for b in params.get("prompt") or [] if isinstance(b, dict)]
+    raw = "\n".join(b["text"] for b in blocks if isinstance(b.get("text"), str)).strip()
+    typed = strip_orca_wrappers(raw)
+    if is_tidy_up(raw) or is_tidy_up(typed):
+        log("answered memory tidy-up locally")
+        echo_memory(session)
+    elif is_internal_prompt(raw):
+        log("kept an internal Orca prompt from dot")
+    elif typed or any(b.get("type") != "text" for b in blocks):
+        cancel = threading.Event()
+        session.cancels.add(cancel)
+
+        def work():
+            respond(request_id, {"stopReason": session.run_turn(blocks, cancel)})
+
+        threading.Thread(target=work, daemon=True).start()
+        return
+    respond(request_id, {"stopReason": "end_turn"})
+
+
+def handle(message):
+    method, request_id = message.get("method"), message.get("id")
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    if method == "session/cancel":
+        with sessions_lock:
+            session = sessions.get(params.get("sessionId"))
+        if session:
+            session.cancel()
+        if request_id is not None:
+            respond(request_id, {})
+    elif request_id is None:
+        return
+    elif method == "initialize":
+        respond(request_id, {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": False,
+                "promptCapabilities": {"image": True, "audio": False, "embeddedContext": False},
+                "mcpCapabilities": {"http": False, "sse": False},
+            },
+            "agentInfo": {"name": "dot", "title": "Dot", "version": VERSION},
+            "authMethods": [],
+        })
+    elif method == "session/new":
+        session_id = uuid.uuid4().hex
+        respond(request_id, {
+            "sessionId": session_id,
+            "models": {"currentModelId": "dot", "availableModels": [{"modelId": "dot", "name": "Dot"}]},
+        })
+        get_session(session_id, params.get("cwd") or "")
+    elif method == "session/prompt":
+        handle_prompt(request_id, params)
+    elif method == "session/close":
+        with sessions_lock:
+            session = sessions.pop(params.get("sessionId"), None)
+        if session:
+            session.cancel()
+            session.closed.set()
+        respond(request_id, {})
+    elif method in ("authenticate", "session/load", "session/resume", "session/set_model", "session/set_mode",
+                    "session/set_config_option", "ping", "health"):
+        respond(request_id, {})
+    else:
+        respond_error(request_id, -32601, "Method not found: %s" % method)
+
+
+def main(argv):
+    if "--version" in argv:
+        print(VERSION)
+        return
+    if "--list-models" in argv:
+        print("auto")
+        return
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    log("bridge %s starting" % VERSION)
+    for line in sys.stdin:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict) or "method" not in message:
+            continue
+        try:
+            handle(message)
+        except Exception as e:
+            log("%s failed: %s" % (message.get("method"), type(e).__name__))
+            if message.get("id") is not None:
+                respond_error(message["id"], -32603, type(e).__name__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
