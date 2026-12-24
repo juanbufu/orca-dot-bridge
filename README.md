@@ -34,12 +34,12 @@ dot 在 ChatGPT 里有自己的聊天室，手机、网页和 Codex 连的都是
 
 **让 agent 帮你装**，把这句话发给它就行：
 
-> 按照 https://github.com/XingjianTian/orca-dot-bridge/blob/main/AGENTS.md 帮我装好 orca-dot-bridge。
+> 按照 https://github.com/juanbufu/orca-dot-bridge/blob/main/AGENTS.md 帮我装好 orca-dot-bridge。
 
 **自己装**，在终端里运行：
 
 ```sh
-git clone https://github.com/XingjianTian/orca-dot-bridge.git
+git clone https://github.com/juanbufu/orca-dot-bridge.git
 mkdir -p ~/.local/bin
 install -m 755 orca-dot-bridge/orca-dot-bridge ~/.local/bin/orca-dot-bridge
 ```
@@ -56,6 +56,6 @@ install -m 755 orca-dot-bridge/orca-dot-bridge ~/.local/bin/orca-dot-bridge
 
 用着顺手的话，点个 Star 支持一下，或者转给身边也在用 dot 的朋友。想写文章、录视频、做教程介绍它，直接发就行，不用提前问我，带上仓库链接就好。
 
-遇到问题请提 [Issue](https://github.com/XingjianTian/orca-dot-bridge/issues)，想一起改也欢迎直接提 PR。改代码前先看下 [AGENTS.md](AGENTS.md)，人和 agent 都适用。
+遇到问题请提 [Issue](https://github.com/juanbufu/orca-dot-bridge/issues)，想一起改也欢迎直接提 PR。改代码前先看下 [AGENTS.md](AGENTS.md)，人和 agent 都适用。
 
 [MIT 许可](LICENSE)

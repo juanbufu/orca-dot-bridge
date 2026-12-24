@@ -34,12 +34,12 @@ You need macOS, Python 3.9 or later, Codex signed in with your ChatGPT account, 
 
 **Let your agent do it.** Send it this:
 
-> Install orca-dot-bridge for me by following https://github.com/XingjianTian/orca-dot-bridge/blob/main/AGENTS.md
+> Install orca-dot-bridge for me by following https://github.com/juanbufu/orca-dot-bridge/blob/main/AGENTS.md
 
 **Or do it yourself:**
 
 ```sh
-git clone https://github.com/XingjianTian/orca-dot-bridge.git
+git clone https://github.com/juanbufu/orca-dot-bridge.git
 mkdir -p ~/.local/bin
 install -m 755 orca-dot-bridge/orca-dot-bridge ~/.local/bin/orca-dot-bridge
 ```
@@ -56,6 +56,6 @@ Then open Settings → Agents in Orca, expand an agent you don't use, set its co
 
 If you like it, leave a star or share it with a friend who uses a dot. Posts, videos and tutorials are welcome too. No need to ask; just link to this repo.
 
-Found a problem? Open an [issue](https://github.com/XingjianTian/orca-dot-bridge/issues) or send a pull request. Read [AGENTS.md](AGENTS.md) before changing code, whether you're a person or an agent.
+Found a problem? Open an [issue](https://github.com/juanbufu/orca-dot-bridge/issues) or send a pull request. Read [AGENTS.md](AGENTS.md) before changing code, whether you're a person or an agent.
 
 [MIT License](LICENSE)

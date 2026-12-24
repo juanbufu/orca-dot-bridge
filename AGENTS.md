@@ -11,7 +11,7 @@
 2. Install the script:
 
    ```sh
-   git clone https://github.com/XingjianTian/orca-dot-bridge.git
+   git clone https://github.com/juanbufu/orca-dot-bridge.git
    mkdir -p ~/.local/bin
    install -m 755 orca-dot-bridge/orca-dot-bridge ~/.local/bin/orca-dot-bridge
    ~/.local/bin/orca-dot-bridge --version
