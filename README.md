@@ -4,6 +4,8 @@
 
 中文 · [English](README.en.md)
 
+> **说明**：这个项目只是我用 Vibe Coding 随手做出来自用的小工具，目前还不算完善，也不保证会持续维护或兼容后续版本变动。不过整体思路和桥接结构还挺清晰的，欢迎直接把这个仓库和思路丢给你自己的 AI Agent，让它按你的环境和需求去改、去定制。
+
 就一个 Python 文件，不用装别的依赖。中间也没有别的模型传话，消息直接发给 dot。
 
 <p align="center">
@@ -23,9 +25,9 @@ dot 在 ChatGPT 里有自己的聊天室，手机、网页和 Codex 连的都是
 
 ## 能做什么
 
-- 手机上聊到一半，回到 Orca 还能看到刚才的内容，接着聊；支持 ACP `session/load` 静默恢复会话，不再弹「无法重新打开旧会话」提示。
-- 离线积压消息按独立气泡补发（默认最多补最近 5 条，可用环境变量 `ORCA_DOT_MAX_CATCH_UP` 调整，更早的给出一条提示并在 ChatGPT 查看），每条附简短本地时间如 `[15:12]`，且严格与当前回合的新回复分在不同气泡。
-- 支持输入 `/sync`（或 `/dot-sync`）仅在本地触发一次补同步，不向 dot 发送消息，也不会提前清除手机上的未读红点；仓库还提供可选的 macOS `launchd` 监控模板，用于在 Orca 回收空闲进程后有新消息时自动唤醒。
+- 手机上聊到一半，回到 Orca 还能看到刚才的内容，接着聊；支持 ACP `session/load` 静默恢复会话，不再弹出「无法重新打开旧会话」提示。
+- 离线积压消息会在回合外按独立气泡补发，附带简短本地时间（如 `[15:12]`），与当前回合的新回复严格分开；默认最多展开最近 5 条（可通过 `ORCA_DOT_MAX_CATCH_UP` 调整），更早的消息仅显示 1 条提示并记录已同步状态防重复。
+- 支持本地 `/sync`（或 `/dot-sync`）按需补同步（不转发给 dot、不标已读），并提供可选的 macOS `launchd` 模板，用于在 Orca 回收空闲进程后收到新消息时自动唤醒。
 - 图片和文件拖进来就能发，单个不超过 30 MB；dot 发来的文件存在 `~/Downloads/dot`。
 - 发送失败会用同一个编号重试，尽量避免断网时 dot 收到两遍。
 - 日志不记聊天内容，`.env`、`.ssh` 里的文件和 `*.pem` 这类密钥文件也不会上传。
@@ -71,10 +73,10 @@ Orca 会在聊天空闲约 30 分钟后自动回收后台智能体进程。如�
 ```sh
 sed "s|YOUR_USERNAME|$USER|g" contrib/com.juanbufu.orca-dot-bridge.watch.plist.example \
   > ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist
-launchctl load ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist
 ```
 
-监控只在「桥进程未运行 + Orca 正在运行 + 聊天室确有新消息」时调用官方 `orca agent send` 发送本地 `/dot-sync` 指令唤醒会话，不会给 dot 发消息，也不会提前标已读。停用可执行 `launchctl unload ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist`。
+监控只在「桥进程未运行 + Orca 正在运行 + 聊天室确有新消息」时调用官方 `orca agent send` 发送本地 `/dot-sync` 指令唤醒会话，不会给 dot 发消息，也不会提前标已读。停用可执行 `launchctl bootout "gui/$(id -u)/com.juanbufu.orca-dot-bridge.watch"`。
 
 ## 用之前要知道
 

@@ -4,6 +4,8 @@
 
 [中文](README.md) · English
 
+> **Note:** This is a small tool I vibe-coded for my own use. It's still a bit rough around the edges, and I can't promise ongoing maintenance or compatibility with future version changes. That said, the overall approach and bridge structure are pretty straightforward—feel free to hand this repo straight to your own AI agent and let it adapt and customize it for your setup and needs.
+
 One Python file, no extra packages. No other model sits in between, so your messages go straight to your dot.
 
 <p align="center">
@@ -23,9 +25,9 @@ Your dot has its own chat room in ChatGPT. Your phone, the web and Codex all joi
 
 ## What you get
 
-- **Pick up where you left off.** Start a chat on your phone, and it's waiting when you come back to Orca. Supports ACP `session/load` so Orca resumes the chat cleanly without a "couldn't reopen its earlier session" warning.
-- **Clean catch-up bubbles.** Offline messages arrive as separate out-of-turn bubbles with a short local timestamp like `[15:12]`, strictly separated from the current turn's reply. By default at most the 5 most recent missed messages are expanded (`ORCA_DOT_MAX_CATCH_UP`), with a short notice when earlier messages were skipped.
-- **On-demand & optional wake sync.** Send `/sync` (or `/dot-sync`) to pull missed messages locally without messaging your dot or clearing unread badges on your phone. An optional macOS `launchd` template is included to wake an idle-evicted Orca chat automatically when new dot messages arrive.
+- **Pick up where you left off.** Start a chat on your phone, and it's waiting when you come back to Orca. Supports ACP `session/load` to silently resume sessions without triggering the "couldn't reopen its earlier session" warning.
+- **Clean catch-up bubbles.** Offline backlog messages are replayed out-of-turn as separate bubbles with a short local timestamp (e.g. `[15:12]`), strictly separated from the current turn's new reply. Expands up to the 5 most recent messages by default (configurable via `ORCA_DOT_MAX_CATCH_UP`) and shows a single deduplicated notice for older ones.
+- **On-demand & optional wake sync.** Send `/sync` (or `/dot-sync`) for on-demand catch-up sync without forwarding to your dot or marking messages as read, plus an optional macOS `launchd` template to auto-wake on new messages after Orca reclaims an idle process.
 - **Files both ways.** Drop in images and files up to 30 MB each. Files from your dot go into `~/Downloads/dot`.
 - **Safe retries.** Retries reuse the same ID, so a failed send shouldn't arrive twice.
 - **Privacy.** Logs never store your messages. Files like `.env`, `*.pem` and anything in `.ssh` are not uploaded.
@@ -71,10 +73,10 @@ Orca evicts idle ACP agent processes after about 30 minutes of inactivity. If yo
 ```sh
 sed "s|YOUR_USERNAME|$USER|g" contrib/com.juanbufu.orca-dot-bridge.watch.plist.example \
   > ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist
-launchctl load ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist
 ```
 
-`--wake-check` only triggers when the bridge is not running, Orca is running, and new displayable messages exist in the room. It uses the official `orca agent send` CLI with a local `/dot-sync` command—it never posts to your dot's room and never marks messages read. Unload it anytime with `launchctl unload ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist`.
+`--wake-check` only triggers when the bridge is not running, Orca is running, and new displayable messages exist in the room. It uses the official `orca agent send` CLI with a local `/dot-sync` command—it never posts to your dot's room and never marks messages read. Unload it anytime with `launchctl bootout "gui/$(id -u)/com.juanbufu.orca-dot-bridge.watch"`.
 
 ## Good to know
 
