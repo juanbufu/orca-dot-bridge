@@ -81,6 +81,7 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.juanbufu.orca-dot-
 ## Good to know
 
 - This is not an official OpenAI or Orca project. It uses the same internal endpoints as Codex to reach your dot and identifies itself as the Codex client. It can stop working whenever those change. Use it only with your own account, and check that this fits OpenAI's terms.
+- You'll see labels like "Waiting for Qoder CLI China…" while waiting for a reply. Orca doesn't have an official way to add a custom ACP agent or set a custom display name yet, so this bridge works by borrowing an unused built-in ACP slot (`qoder-cn` in the example) via command override (`agentCmdOverrides`). Until Orca officially supports custom ACP channels, there's no official way to change that display name—though you can switch to any other unused slot, not just `qoder-cn`. If seeing another name in the UI bothers you, it's worth knowing upfront: we don't recommend modifying the Orca app bundle (it breaks the app signature), and this repo won't provide any patching scripts.
 - Plain text you send from other apps is not quoted into Orca anymore. Files/images and phone call summaries from other devices get a clear label (call summaries no longer show up as a 📎 file), and are only synced between turns so they never land above dot's reply in an active turn.
 - Quoted replies, reactions and typing indicators don't work from Orca yet.
 
