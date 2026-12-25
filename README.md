@@ -23,7 +23,9 @@ dot 在 ChatGPT 里有自己的聊天室，手机、网页和 Codex 连的都是
 
 ## 能做什么
 
-- 手机上聊到一半，回到 Orca 还能看到刚才的内容，接着聊。
+- 手机上聊到一半，回到 Orca 还能看到刚才的内容，接着聊；支持 ACP `session/load` 静默恢复会话，不再弹「无法重新打开旧会话」提示。
+- 离线积压消息按独立气泡补发（默认最多补最近 5 条，可用环境变量 `ORCA_DOT_MAX_CATCH_UP` 调整，更早的给出一条提示并在 ChatGPT 查看），每条附简短本地时间如 `[15:12]`，且严格与当前回合的新回复分在不同气泡。
+- 支持输入 `/sync`（或 `/dot-sync`）仅在本地触发一次补同步，不向 dot 发送消息，也不会提前清除手机上的未读红点；仓库还提供可选的 macOS `launchd` 监控模板，用于在 Orca 回收空闲进程后有新消息时自动唤醒。
 - 图片和文件拖进来就能发，单个不超过 30 MB；dot 发来的文件存在 `~/Downloads/dot`。
 - 发送失败会用同一个编号重试，尽量避免断网时 dot 收到两遍。
 - 日志不记聊天内容，`.env`、`.ssh` 里的文件和 `*.pem` 这类密钥文件也不会上传。
@@ -61,6 +63,18 @@ install -m 755 orca-dot-bridge/orca-dot-bridge ~/.local/bin/orca-dot-bridge
 4. 点「创建」，Dot 就会出现在 Bots 里。
 
 点开 Dot 打个招呼，它回你就说明连上了。消息会以你的名义发给你真正的 dot，手机上也能看到。
+
+### 可选：Orca 休眠/重启后自动唤醒同步（macOS `launchd`）
+
+Orca 会在聊天空闲约 30 分钟后自动回收后台智能体进程。如果希望手机上聊完后无需手动发消息也能自动拉起同步，可启用仓库里的模板 [contrib/com.juanbufu.orca-dot-bridge.watch.plist.example](contrib/com.juanbufu.orca-dot-bridge.watch.plist.example)：
+
+```sh
+sed "s|YOUR_USERNAME|$USER|g" contrib/com.juanbufu.orca-dot-bridge.watch.plist.example \
+  > ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist
+launchctl load ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist
+```
+
+监控只在「桥进程未运行 + Orca 正在运行 + 聊天室确有新消息」时调用官方 `orca agent send` 发送本地 `/dot-sync` 指令唤醒会话，不会给 dot 发消息，也不会提前标已读。停用可执行 `launchctl unload ~/Library/LaunchAgents/com.juanbufu.orca-dot-bridge.watch.plist`。
 
 ## 用之前要知道
 

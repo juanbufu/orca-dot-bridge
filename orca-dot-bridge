@@ -9,11 +9,14 @@ and the dot's own messaging room. No other model sits in between.
 
 import base64
 import binascii
+import fcntl
 import hashlib
 import json
 import mimetypes
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -23,8 +26,20 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 BASE_URL = "https://chatgpt.com/backend-api"
+
+
+def _env_int(name, default, minimum=1):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+        return value if value >= minimum else default
+    except ValueError:
+        return default
+
 
 AUTH_PATH = os.path.join(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "auth.json")
 STATE_DIR = os.path.expanduser(os.environ.get("ORCA_DOT_STATE_DIR") or "~/.local/share/orca-dot-bridge")
@@ -37,7 +52,10 @@ MAX_TURN_SECS = 240.0
 
 PAGE_SIZE = 20
 MAX_CATCH_UP_PAGES = 5
-MAX_CATCH_UP_SHOWN = 20
+MAX_CATCH_UP_SHOWN = _env_int("ORCA_DOT_MAX_CATCH_UP", 5, minimum=1)
+WAKE_COOLDOWN_SECS = _env_int("ORCA_DOT_WAKE_COOLDOWN_SECS", 90, minimum=10)
+POST_TURN_FLUSH_DELAY_SECS = 0.15
+SYNC_COMMANDS = {"/sync", "/dot-sync"}
 
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
@@ -86,6 +104,34 @@ def parse_ts(value):
 
 def human_size(size):
     return "%.1f MB" % (size / 1048576.0) if size >= 1048576 else "%d KB" % max(1, size // 1024)
+
+
+_MD_BLOCK_RE = re.compile(r"^(?:#{1,6}\s|>|```|~~~|[-*+]\s|\d+[.)]\s|---+\s*$|\*\*\*+\s*$)")
+
+
+def format_local_time(value, now=None, tz=None):
+    """ISO timestamp -> short local time string: HH:MM if same date, else MM-DD HH:MM."""
+    us = parse_ts(value)
+    if not us:
+        return ""
+    moment = datetime.fromtimestamp(us / 1_000_000.0, tz=timezone.utc)
+    dt = moment.astimezone(tz) if tz is not None else moment.astimezone()
+    ref_base = now if now is not None else datetime.now(timezone.utc)
+    ref = ref_base.astimezone(tz) if tz is not None else ref_base.astimezone()
+    if dt.date() == ref.date():
+        return dt.strftime("%H:%M")
+    return dt.strftime("%m-%d %H:%M")
+
+
+def prefix_time(text, stamp):
+    """Attach a short [HH:MM] tag without breaking Markdown block syntax."""
+    if not stamp:
+        return text
+    if not text:
+        return "[%s]" % stamp
+    if _MD_BLOCK_RE.match(text.lstrip(" \t")):
+        return "[%s]\n\n%s" % (stamp, text)
+    return "[%s] %s" % (stamp, text)
 
 
 # --- HTTP ------------------------------------------------------------------
@@ -454,6 +500,10 @@ def is_tidy_up(raw):
     return raw.startswith("Tidy-up:") and ("tidy your memory" in raw[:200] or len(raw) > 1500)
 
 
+def is_sync_command(typed):
+    return typed.strip().lower() in SYNC_COMMANDS
+
+
 SECRET_DIRS = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 SECRET_NAME_RE = re.compile(
     r"^(\.env(\..+)?|\.netrc|\.npmrc|\.pypirc|auth\.json|credentials(\.json)?"
@@ -610,109 +660,272 @@ def markdown_link(name, path, image=False):
     return "%s[%s](%s)" % ("!" if image else "", re.sub(r"[\[\]\\\n]", " ", name), target)
 
 
+def is_displayable(room, message, own_requests, include_elsewhere=True):
+    """Return True if this room message would render a visible bubble in Orca."""
+    if message.get("deleted_at") or message.get("role") != "user":
+        return False
+    sender = message.get("account_user_id")
+    if sender == room.dot_id:
+        return bool(message_text(message).strip() or message_attachments(message))
+    if sender == room.human_id:
+        if not include_elsewhere or message.get("request_id") in own_requests:
+            return False
+        return bool(message_attachments(message))
+    return False
+
+
 class Session:
-    def __init__(self, session_id, cwd=""):
+    def __init__(self, session_id, cwd="", used=False):
         self.id = session_id
         self.cwd = cwd
         self.turn_lock = threading.Lock()
         self.sync_lock = threading.RLock()
         self.cancels = set()
         self.closed = threading.Event()
+        self.wake = threading.Event()
+        self._follow_started = False
+        self._follow_thread = None
         self.turn_active = False
-        self.used = False  # the user has sent something from this chat
+        self.used = bool(used)  # the user has sent something from (or loaded) this chat
         self.last_activity = time.time()
 
         self.baseline = None  # messages up to here were shown before this chat
         self.newest = 0
-        self.seen = {}  # message id -> text already shown
+        self.seen = {}  # message id -> raw text already shown
+        self.stamped = set()  # message ids whose time prefix has already been emitted
         self.edits = {}
         self.shown_files = set()
         self.shown_reactions = set()
         self.own_requests = set()
+        self.pending_backlog = {}  # message id -> raw message queued for post-turn emission
+        self.backlog_truncated = False
         self.dot_updates = 0
         self.unread = None  # created_at of the newest dot message not yet marked read
+
+    # -- lifecycle
+
+    def start_follow(self, initial_delay=0.0):
+        with self.sync_lock:
+            if self._follow_started:
+                self.trigger_async_sync(delay=initial_delay)
+                return
+            self._follow_started = True
+            t = threading.Thread(target=self.follow, args=(initial_delay,), daemon=True)
+            self._follow_thread = t
+        t.start()
+
+    def trigger_async_sync(self, delay=0.0):
+        if delay <= 0:
+            self.wake.set()
+            return
+
+        def _fire():
+            if not self.closed.wait(delay):
+                self.wake.set()
+
+        threading.Thread(target=_fire, daemon=True).start()
+
+    def close(self, join=False, timeout=1.0):
+        self.cancel()
+        self.closed.set()
+        self.wake.set()
+        if join and self._follow_thread is not None:
+            self._follow_thread.join(timeout=timeout)
+
+    def has_pending_backlog(self):
+        with self.sync_lock:
+            return bool(self.pending_backlog)
 
     # -- room -> Orca
 
     def notice(self, text):
         emit(self.id, "（%s）" % text, "notice-" + uuid.uuid4().hex)
 
+    def _fetch_items(self, room):
+        items = room.page()
+        if self.baseline is None:
+            self.baseline = load_cursor(room.id)
+        if self.baseline is None:
+            # First run ever: start from now instead of replaying history.
+            self.baseline = max([parse_ts(m.get("created_at")) for m in items] or [0])
+        max_pages = max(MAX_CATCH_UP_PAGES, (max(1, MAX_CATCH_UP_SHOWN) // PAGE_SIZE) + 2)
+        truncated = False
+        for _ in range(max_pages - 1):
+            if not items or items[0]["id"] in self.seen or parse_ts(items[0].get("created_at")) <= self.baseline:
+                break
+            older = room.page(before=items[0]["id"])
+            if not older:
+                break
+            items = older + items
+        else:
+            if items and items[0]["id"] not in self.seen and parse_ts(items[0].get("created_at")) > self.baseline:
+                truncated = True
+        dedup = {}
+        for message in items:
+            if parse_ts(message.get("created_at")) > self.baseline:
+                dedup[message["id"]] = message
+        ordered = sorted(dedup.values(), key=lambda m: parse_ts(m.get("created_at")))
+        return ordered, truncated
+
+    def _mark_reactions_seen(self, room, message):
+        reactions = message.get("reactions")
+        for key, value in (reactions.items() if isinstance(reactions, dict) else ()):
+            emoji = value if key == room.dot_id else key if value == room.dot_id else None
+            if isinstance(emoji, str):
+                self.shown_reactions.add((message["id"], emoji))
+
+    def _emit_batch(self, room, items, include_time=False, truncated=False):
+        include_elsewhere = not self.turn_active
+        fresh = [
+            m for m in items
+            if m["id"] not in self.seen
+            and is_displayable(room, m, self.own_requests, include_elsewhere=include_elsewhere)
+        ]
+        cap = max(1, MAX_CATCH_UP_SHOWN)
+        hidden = set()
+        if not self.turn_active and len(fresh) > cap:
+            hidden = {m["id"] for m in fresh[:-cap]}
+            if truncated:
+                self.notice("较早还有至少 %d 条其他设备消息未展开，可在 ChatGPT 查看" % len(hidden))
+            else:
+                self.notice("较早还有 %d 条其他设备消息未展开，可在 ChatGPT 查看" % len(hidden))
+        emitted = 0
+        for message in items:
+            mid = message["id"]
+            if mid in hidden:
+                self.seen[mid] = message_text(message)
+                self.shown_files.update((mid, i) for i in range(len(message_attachments(message))))
+                self._mark_reactions_seen(room, message)
+            else:
+                if self.show(room, message, include_time=include_time):
+                    emitted += 1
+            self.newest = max(self.newest, parse_ts(message.get("created_at")))
+        if self.used and self.newest and not self.pending_backlog:
+            save_cursor(room.id, self.newest)
+        return emitted
+
+    def collect_backlog(self):
+        """Hold pre-turn Dot messages aside so they never fuse into the current turn's bubble."""
+        with self.sync_lock:
+            room = current_room()
+            try:
+                items, truncated = self._fetch_items(room)
+            except ApiError as e:
+                if e.status in (403, 404, 410):
+                    forget_room()
+                raise
+            if truncated:
+                self.backlog_truncated = True
+            for message in items:
+                mid = message["id"]
+                self.newest = max(self.newest, parse_ts(message.get("created_at")))
+                if mid in self.seen:
+                    continue
+                sender = message.get("account_user_id")
+                if message.get("deleted_at") or message.get("role") != "user" or sender not in (room.dot_id, room.human_id):
+                    self.seen[mid] = ""
+                    continue
+                if sender == room.human_id:
+                    # Never inject other-device user messages into an active turn.
+                    self.seen[mid] = message_text(message)
+                    self.shown_files.update((mid, i) for i in range(len(message_attachments(message))))
+                    self._mark_reactions_seen(room, message)
+                    continue
+                if is_displayable(room, message, self.own_requests, include_elsewhere=False):
+                    self.pending_backlog[mid] = message
+                else:
+                    self.seen[mid] = message_text(message)
+                self.unread = message.get("created_at") or self.unread
+
+    def flush_backlog(self):
+        """Emit queued pre-turn Dot backlog outside any turn, one bubble per message (capped)."""
+        with self.sync_lock:
+            if self.turn_active or not self.pending_backlog:
+                return 0
+            room = current_room()
+            items = sorted(self.pending_backlog.values(), key=lambda m: parse_ts(m.get("created_at")))
+            truncated = self.backlog_truncated
+            self.pending_backlog.clear()
+            self.backlog_truncated = False
+            return self._emit_batch(room, items, include_time=True, truncated=truncated)
+
     def sync(self):
         """Show everything new in the room, oldest first."""
         with self.sync_lock:
             room = current_room()
             try:
-                items = room.page()
-                if self.baseline is None:
-                    self.baseline = load_cursor(room.id)
-                if self.baseline is None:
-                    # First run ever: start from now instead of replaying history.
-                    self.baseline = max([parse_ts(m.get("created_at")) for m in items] or [0])
-                for _ in range(MAX_CATCH_UP_PAGES - 1):
-                    if not items or items[0]["id"] in self.seen or parse_ts(items[0].get("created_at")) <= self.baseline:
-                        break
-                    older = room.page(before=items[0]["id"])
-                    if not older:
-                        break
-                    items = older + items
+                items, truncated = self._fetch_items(room)
             except ApiError as e:
                 if e.status in (403, 404, 410):
                     forget_room()
                 raise
 
-            items = [m for m in items if parse_ts(m.get("created_at")) > self.baseline]
-            fresh = [m for m in items if m["id"] not in self.seen]
-            hidden = {m["id"] for m in fresh[:-MAX_CATCH_UP_SHOWN]}
-            if hidden:
-                self.notice("还有 %d 条更早的消息没有显示，可以在 ChatGPT 里看" % len(hidden))
-            for message in items:
-                if message["id"] in hidden:
-                    self.seen[message["id"]] = message_text(message)
-                    self.shown_files.update((message["id"], i) for i in range(len(message_attachments(message))))
-                else:
-                    self.show(room, message)
-                self.newest = max(self.newest, parse_ts(message.get("created_at")))
-            if self.used and self.newest:
-                save_cursor(room.id, self.newest)
+            if self.turn_active and self.pending_backlog:
+                # Keep pre-turn backlog out of the active turn, refreshing snapshots if they grew.
+                filtered = []
+                for message in items:
+                    mid = message["id"]
+                    if mid in self.pending_backlog:
+                        self.pending_backlog[mid] = message
+                    else:
+                        filtered.append(message)
+                items = filtered
+                truncated = False
+            return self._emit_batch(room, items, include_time=not self.turn_active, truncated=truncated)
 
-    def show(self, room, message):
+    def show(self, room, message, include_time=False):
         mid = message["id"]
         sender = message.get("account_user_id")
         if message.get("deleted_at") or message.get("role") != "user" or sender not in (room.dot_id, room.human_id):
             self.seen.setdefault(mid, "")
-            return
+            return False
         if sender == room.human_id:
+            emitted = False
             if mid not in self.seen:
                 self.seen[mid] = message_text(message)
                 if not self.turn_active and message.get("request_id") not in self.own_requests:
-                    self.show_from_elsewhere(message)
-            self.show_reactions(room, message)
-            return
+                    emitted = self.show_from_elsewhere(message)
+            if self.show_reactions(room, message):
+                emitted = True
+            return emitted
 
         text, before = message_text(message), self.seen.get(mid)
+        stamp = format_local_time(message.get("created_at")) if include_time else ""
         updated = False
         if before is None or text.startswith(before):
             piece = text[len(before or ""):]
-            emit(self.id, piece, mid if mid not in self.edits else "%s-edit-%d" % (mid, self.edits[mid]))
+            if piece:
+                out = piece
+                if stamp and mid not in self.stamped:
+                    out = prefix_time(piece, stamp)
+                    self.stamped.add(mid)
+                emit(self.id, out, mid if mid not in self.edits else "%s-edit-%d" % (mid, self.edits[mid]))
+                updated = True
             self.seen[mid] = text
-            updated = bool(piece)
         elif text.strip() != before.strip() and not before.startswith(text):
             # Orca can only append to a bubble, so a rewritten message gets a new one.
             self.edits[mid] = self.edits.get(mid, 0) + 1
-            emit(self.id, "（dot 改了一条消息）\n\n" + text, "%s-edit-%d" % (mid, self.edits[mid]))
+            body = "（dot 改了一条消息）\n\n" + text
+            emit(self.id, prefix_time(body, stamp) if stamp else body, "%s-edit-%d" % (mid, self.edits[mid]))
             self.seen[mid] = text
+            self.stamped.add(mid)
             updated = True
         for index, attachment in enumerate(message_attachments(message)):
             if (mid, index) not in self.shown_files:
                 self.shown_files.add((mid, index))
                 line = self.describe_attachment(room, attachment, text)
                 if line:
-                    emit(self.id, ("\n\n" if text else "") + line + "\n", mid)
+                    if stamp and mid not in self.stamped:
+                        emit(self.id, "[%s]\n\n%s\n" % (stamp, line), mid)
+                        self.stamped.add(mid)
+                    else:
+                        emit(self.id, ("\n\n" if text else "") + line + "\n", mid)
                     updated = True
         if updated:
             self.dot_updates += 1
             self.last_activity = time.time()
             self.unread = message.get("created_at")
+        return updated
 
     def show_from_elsewhere(self, message):
         attachments = message_attachments(message)
@@ -733,15 +946,19 @@ class Session:
         for body in bubbles:
             emit(self.id, body, "elsewhere-" + message["id"])
             self.last_activity = time.time()
+        return bool(bubbles)
 
     def show_reactions(self, room, message):
         reactions = message.get("reactions")
+        emitted = False
         for key, value in (reactions.items() if isinstance(reactions, dict) else ()):
             emoji = value if key == room.dot_id else key if value == room.dot_id else None
             if isinstance(emoji, str) and (message["id"], emoji) not in self.shown_reactions:
                 self.shown_reactions.add((message["id"], emoji))
                 emit(self.id, "（dot 回应了 %s）" % emoji, "reaction-%s-%d" % (message["id"], len(self.shown_reactions)))
                 self.dot_updates += 1
+                emitted = True
+        return emitted
 
     def describe_attachment(self, room, attachment, text):
         kind = attachment.get("type")
@@ -760,21 +977,32 @@ class Session:
             return markdown_link(attachment_name(attachment), url).replace("%3F", "?").replace("%23", "#").replace("%25", "%")
         return "（dot 发来一张这里显示不了的卡片，可以在 ChatGPT 或 Codex 里看）"
 
-    def follow(self):
+    def follow(self, initial_delay=0.0):
         """Between turns, keep the chat in step with the room."""
+        if initial_delay > 0 and self.closed.wait(initial_delay):
+            return
         failures = 0
         while not self.closed.is_set():
+            self.wake.clear()
             if not self.turn_active:
                 try:
-                    self.sync()
+                    flushed = self.flush_backlog() if self.has_pending_backlog() else 0
+                    emitted = self.sync()
+                    if failures:
+                        log("idle sync recovered after %d failure(s)" % failures)
+                    if flushed or emitted:
+                        log("idle sync emitted %d item(s)" % (flushed + emitted))
                     failures = 0
                 except Exception as e:
                     failures += 1
-                    if failures in (1, 10):
-                        log("idle sync failed: %s %s" % (type(e).__name__, getattr(e, "status", "")))
+                    if failures in (1, 5, 10) or failures % 30 == 0:
+                        log("idle sync failed (%d): %s %s" % (failures, type(e).__name__, getattr(e, "status", "")))
+            if self.closed.is_set():
+                break
             idle = time.time() - self.last_activity
-            delay = 3 if idle < 120 else 8 if idle < 1800 else 20
-            self.closed.wait(min(120, delay * 2 ** min(failures, 6)))
+            base = 3 if idle < 120 else 8 if idle < 1800 else 20
+            wait_secs = min(60, 5 * (2 ** min(failures - 1, 4))) if failures else base
+            self.wake.wait(wait_secs)
 
     def mark_read(self):
         # Only around a turn, when the user is really here; otherwise phones would lose their unread badge.
@@ -808,7 +1036,7 @@ class Session:
 
     def take_turn(self, blocks, cancel):
         try:
-            self.sync()
+            self.collect_backlog()
             self.mark_read()
         except ApiError as e:
             log("sync before sending failed: %d" % e.status)
@@ -906,15 +1134,62 @@ class Session:
 
 sessions = {}
 sessions_lock = threading.Lock()
+_bridge_lock_fd = None
 
 
-def get_session(session_id, cwd=""):
+def _lock_path():
+    return os.path.join(STATE_DIR, "bridge.lock")
+
+
+def acquire_bridge_lock():
+    """Hold a shared kernel lock while the ACP bridge is running, so --wake-check can detect liveness."""
+    global _bridge_lock_fd
+    if _bridge_lock_fd is not None:
+        return True
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        _bridge_lock_fd = fd
+        return True
+    except OSError:
+        return False
+
+
+def is_bridge_running():
+    """Return True if at least one ACP bridge process currently holds bridge.lock."""
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
+def get_session(session_id, cwd="", used=False, start_follow=True, initial_delay=0.0):
     with sessions_lock:
         session = sessions.get(session_id)
         if session is None:
-            session = sessions[session_id] = Session(session_id, cwd)
-            threading.Thread(target=session.follow, daemon=True).start()
-        return session
+            session = sessions[session_id] = Session(session_id, cwd, used=used)
+        else:
+            if cwd:
+                session.cwd = cwd
+            if used:
+                session.used = True
+    if start_follow:
+        session.start_follow(initial_delay=initial_delay)
+    return session
 
 
 def echo_memory(session):
@@ -936,21 +1211,35 @@ def handle_prompt(request_id, params):
     blocks = [b for b in params.get("prompt") or [] if isinstance(b, dict)]
     raw = "\n".join(b["text"] for b in blocks if isinstance(b.get("text"), str)).strip()
     typed = strip_orca_wrappers(raw)
+    has_non_text = any(b.get("type") != "text" for b in blocks)
     if is_tidy_up(raw) or is_tidy_up(typed):
         log("answered memory tidy-up locally")
         echo_memory(session)
     elif is_internal_prompt(raw):
         log("kept an internal Orca prompt from dot")
-    elif typed or any(b.get("type") != "text" for b in blocks):
+    elif not has_non_text and is_sync_command(typed):
+        log("local sync command received")
+        session.used = True
+        respond(request_id, {"stopReason": "end_turn"})
+        session.trigger_async_sync(delay=POST_TURN_FLUSH_DELAY_SECS)
+        return
+    elif typed or has_non_text:
         cancel = threading.Event()
         session.cancels.add(cancel)
 
         def work():
-            respond(request_id, {"stopReason": session.run_turn(blocks, cancel)})
+            stop_reason = session.run_turn(blocks, cancel)
+            respond(request_id, {"stopReason": stop_reason})
+            if session.has_pending_backlog():
+                session.trigger_async_sync(delay=POST_TURN_FLUSH_DELAY_SECS)
 
         threading.Thread(target=work, daemon=True).start()
         return
     respond(request_id, {"stopReason": "end_turn"})
+
+
+def _models_payload():
+    return {"currentModelId": "dot", "availableModels": [{"modelId": "dot", "name": "Dot"}]}
 
 
 def handle(message):
@@ -969,7 +1258,8 @@ def handle(message):
         respond(request_id, {
             "protocolVersion": 1,
             "agentCapabilities": {
-                "loadSession": False,
+                "loadSession": True,
+                "sessionCapabilities": {"resume": {}},
                 "promptCapabilities": {"image": True, "audio": False, "embeddedContext": False},
                 "mcpCapabilities": {"http": False, "sse": False},
             },
@@ -980,23 +1270,188 @@ def handle(message):
         session_id = uuid.uuid4().hex
         respond(request_id, {
             "sessionId": session_id,
-            "models": {"currentModelId": "dot", "availableModels": [{"modelId": "dot", "name": "Dot"}]},
+            "models": _models_payload(),
         })
-        get_session(session_id, params.get("cwd") or "")
+        get_session(session_id, params.get("cwd") or "", used=False, initial_delay=0.2)
+    elif method in ("session/load", "session/resume"):
+        session_id = params.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            respond_error(request_id, -32602, "Missing sessionId")
+            return
+        # Respond before starting follow(): Orca treats updates emitted during session/load as replay.
+        respond(request_id, {"models": _models_payload()})
+        get_session(session_id, params.get("cwd") or "", used=True, initial_delay=0.2)
+        log("%s restored session" % method)
     elif method == "session/prompt":
         handle_prompt(request_id, params)
     elif method == "session/close":
         with sessions_lock:
             session = sessions.pop(params.get("sessionId"), None)
         if session:
-            session.cancel()
-            session.closed.set()
+            session.close()
         respond(request_id, {})
-    elif method in ("authenticate", "session/load", "session/resume", "session/set_model", "session/set_mode",
+    elif method in ("authenticate", "session/set_model", "session/set_mode",
                     "session/set_config_option", "ping", "health"):
         respond(request_id, {})
     else:
         respond_error(request_id, -32601, "Method not found: %s" % method)
+
+
+# --- optional launchd wake-check (read-only room poll + official Orca CLI) --
+
+def find_orca_cli():
+    configured = os.environ.get("ORCA_BIN")
+    if configured and os.path.isfile(configured) and os.access(configured, os.X_OK):
+        return configured
+    found = shutil.which("orca")
+    if found:
+        return found
+    default_mac = "/Applications/Orca.app/Contents/Resources/bin/orca"
+    if os.path.isfile(default_mac) and os.access(default_mac, os.X_OK):
+        return default_mac
+    return None
+
+
+def _run_orca_json(orca_bin, args, timeout=15):
+    proc = subprocess.run([orca_bin] + list(args), capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        return None
+
+
+def _wake_state_path():
+    return os.path.join(STATE_DIR, "wake.json")
+
+
+def _load_wake_state():
+    try:
+        with open(_wake_state_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return float(data.get("last_wake_at") or 0), int(data.get("last_wake_ts") or 0)
+    except (OSError, ValueError, TypeError):
+        pass
+    return 0.0, 0
+
+
+def _save_wake_state(wake_at, wake_ts):
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        temp = "%s.%d.tmp" % (_wake_state_path(), os.getpid())
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump({"last_wake_at": wake_at, "last_wake_ts": wake_ts}, f)
+        os.replace(temp, _wake_state_path())
+    except OSError:
+        pass
+
+
+def _parse_wake_args(argv):
+    opts = {
+        "session_id": (os.environ.get("ORCA_DOT_SESSION_ID") or "").strip(),
+        "agent": (os.environ.get("ORCA_DOT_AGENT") or "qoder-cn").strip(),
+        "sync_command": (os.environ.get("ORCA_DOT_SYNC_COMMAND") or "/dot-sync").strip() or "/dot-sync",
+        "dry_run": False,
+    }
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dry-run":
+            opts["dry_run"] = True
+        elif arg == "--session-id" and i + 1 < len(argv):
+            opts["session_id"] = argv[i + 1].strip()
+            i += 1
+        elif arg == "--agent" and i + 1 < len(argv):
+            opts["agent"] = argv[i + 1].strip()
+            i += 1
+        elif arg == "--sync-command" and i + 1 < len(argv):
+            opts["sync_command"] = argv[i + 1].strip() or "/dot-sync"
+            i += 1
+        i += 1
+    return opts
+
+
+def run_wake_check(argv, run_orca=_run_orca_json, now_fn=time.time):
+    """One-shot monitor for launchd: wake an idle/evicted Orca chat only when new Dot messages exist.
+
+    Never sends messages to the Dot room and never marks messages as read.
+    """
+    opts = _parse_wake_args(argv)
+    if is_bridge_running():
+        return {"action": "skip", "reason": "bridge_running"}
+
+    orca_bin = find_orca_cli()
+    if not orca_bin:
+        return {"action": "skip", "reason": "orca_not_found"}
+
+    status = run_orca(orca_bin, ["status", "--json"], 10)
+    res = (status or {}).get("result") or {}
+    if not ((res.get("app") or {}).get("running") and (res.get("runtime") or {}).get("reachable")):
+        return {"action": "skip", "reason": "orca_not_running"}
+
+    listed = run_orca(orca_bin, ["agent", "list", "--json"], 10)
+    agents = ((listed or {}).get("result") or {}).get("agents") or []
+    chats = [a for a in agents if isinstance(a, dict) and a.get("kind") == "chat" and a.get("orcaSessionId")]
+
+    target_sid = opts["session_id"]
+    if target_sid.startswith("orca_session_id:"):
+        target_sid = target_sid[len("orca_session_id:"):]
+    if target_sid:
+        matches = [a for a in chats if a.get("orcaSessionId") == target_sid]
+    else:
+        matches = [a for a in chats if a.get("agent") == opts["agent"]]
+    if len(matches) != 1:
+        if len(matches) > 1:
+            log("wake-check: multiple chats matched agent=%s; set ORCA_DOT_SESSION_ID" % opts["agent"])
+        return {"action": "skip", "reason": "no_unique_chat"}
+
+    chat = matches[0]
+    if chat.get("state") == "working":
+        return {"action": "skip", "reason": "chat_working"}
+
+    try:
+        room = current_room()
+        cursor = load_cursor(room.id)
+        if cursor is None:
+            return {"action": "skip", "reason": "no_cursor"}
+        items = room.page()
+    except ApiError as e:
+        log("wake-check room poll failed: %s" % e.status)
+        return {"action": "error", "reason": "api_%d" % e.status}
+
+    new_items = [
+        m for m in items
+        if parse_ts(m.get("created_at")) > cursor
+        and is_displayable(room, m, set(), include_elsewhere=True)
+    ]
+    if not new_items:
+        return {"action": "skip", "reason": "no_new_messages"}
+
+    newest_ts = max(parse_ts(m.get("created_at")) for m in new_items)
+    now = now_fn()
+    last_wake_at, last_wake_ts = _load_wake_state()
+    if now - last_wake_at < WAKE_COOLDOWN_SECS:
+        return {"action": "skip", "reason": "cooldown"}
+    if newest_ts <= last_wake_ts and now - last_wake_at < WAKE_COOLDOWN_SECS * 5:
+        return {"action": "skip", "reason": "already_woken"}
+
+    if opts["dry_run"]:
+        return {"action": "dry_run", "new_count": len(new_items)}
+
+    sent = run_orca(
+        orca_bin,
+        ["agent", "send", "orca_session_id:" + chat["orcaSessionId"], opts["sync_command"], "--json"],
+        15,
+    )
+    if not (sent and sent.get("ok")):
+        log("wake-check failed to trigger Orca chat")
+        return {"action": "error", "reason": "orca_send_failed"}
+
+    _save_wake_state(now, newest_ts)
+    log("wake-check triggered sync new_items=%d" % len(new_items))
+    return {"action": "woken", "new_count": len(new_items)}
 
 
 def main(argv):
@@ -1006,7 +1461,13 @@ def main(argv):
     if "--list-models" in argv:
         print("auto")
         return
+    if "--wake-check" in argv:
+        result = run_wake_check(argv)
+        if "--dry-run" in argv:
+            print(json.dumps(result))
+        return
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    acquire_bridge_lock()
     log("bridge %s starting" % VERSION)
     for line in sys.stdin:
         try:

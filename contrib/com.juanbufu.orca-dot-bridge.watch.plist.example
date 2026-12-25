@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.juanbufu.orca-dot-bridge.watch</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOUR_USERNAME/.local/bin/orca-dot-bridge</string>
+    <string>--wake-check</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Applications/Orca.app/Contents/Resources/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <!-- Optional: pin a specific Orca chat if you have more than one Dot chat -->
+    <!-- <key>ORCA_DOT_SESSION_ID</key><string>YOUR_ORCA_SESSION_ID</string> -->
+    <!-- Optional: agent ID configured in Orca Settings -> Agents (default: qoder-cn) -->
+    <!-- <key>ORCA_DOT_AGENT</key><string>qoder-cn</string> -->
+  </dict>
+
+  <key>StartInterval</key>
+  <integer>45</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>LowPriorityIO</key>
+  <true/>
+</dict>
+</plist>

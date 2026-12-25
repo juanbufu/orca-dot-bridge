@@ -48,9 +48,10 @@ sequenceDiagram
 | `http`, `authed`, `api` | Requests and auth |
 | `Room` | Dot room: read, send, upload, download |
 | `read_prompt` | Parses an Orca prompt into text and files |
-| `Session.sync` | Shows new messages in Orca |
-| `Session.take_turn` | Sends one message and waits for the reply |
-| `handle` | Handles Orca's ACP calls |
+| `Session.sync` | Shows new messages in Orca (capped catch-up outside turns, with local timestamps) |
+| `Session.take_turn` | Holds pre-turn backlog aside, sends one message, waits for reply, then flushes backlog out-of-turn |
+| `handle` | Handles Orca's ACP calls (`initialize`, `session/new`, `session/load`, `session/resume`, `session/prompt`, `/sync`) |
+| `run_wake_check` | Optional `--wake-check` one-shot monitor for `launchd` (read-only room poll + `orca agent send`) |
 
 The room API has no public documentation. Reference the open-source Codex client: [`codex-rs/tui/src/dot`](https://github.com/openai/codex/tree/main/codex-rs/tui/src/dot).
 
@@ -65,7 +66,8 @@ The room API has no public documentation. Reference the open-source Codex client
 
 **Keep the chat correct**
 
-- Set `messageId` on every `agent_message_chunk`. Without it, Orca merges late messages into the previous bubble.
+- Set `messageId` on every `agent_message_chunk`, and emit offline catch-up outside active `session/prompt` turns so Orca never merges backlog into a turn's reply block.
+- Advertise `loadSession: true` and handle `session/load` / `session/resume` without replaying old history, starting `follow()` only after responding.
 - Reuse the same `request_id` on retry. A new ID can deliver the message twice.
 - On first run, start from now; do not replay old messages.
 - Mark messages as read only around a turn. Otherwise the user's phone stops showing them as unread.

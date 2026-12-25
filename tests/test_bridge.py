@@ -143,6 +143,18 @@ class BridgeCase(unittest.TestCase):
                 result[update["messageId"]] = result.get(update["messageId"], "") + update["content"]["text"]
         return list(result.values())
 
+    def bubble_items(self):
+        """List of (messageId, text) in order of first appearance."""
+        result = {}
+        for item in self.out:
+            if item.get("method") == "session/update":
+                update = item["params"]["update"]
+                result[update["messageId"]] = result.get(update["messageId"], "") + update["content"]["text"]
+        return list(result.items())
+
+    def stamp_for(self, message):
+        return self.bridge.format_local_time(message["created_at"])
+
     def turn(self, session, *blocks):
         blocks = [{"type": "text", "text": b} if isinstance(b, str) else b for b in blocks]
         return session.run_turn(blocks, threading.Event())
@@ -162,9 +174,9 @@ class SyncTests(BridgeCase):
         session = self.session()
         session.sync()
         self.assertEqual(self.bubbles(), [])
-        self.room.add("dot", "new")
+        msg = self.room.add("dot", "new")
         session.sync()
-        self.assertEqual(self.bubbles(), ["new"])
+        self.assertEqual(self.bubbles(), ["[%s] new" % self.stamp_for(msg)])
 
     def test_each_message_is_its_own_bubble_and_growth_appends(self):
         session = self.session()
@@ -172,10 +184,13 @@ class SyncTests(BridgeCase):
         first = self.room.add("dot", "Hel")
         session.sync()
         first["content"]["text"] = "Hello"
-        self.room.add("dot", "Second")
+        second = self.room.add("dot", "Second")
         session.sync()
         session.sync()
-        self.assertEqual(self.bubbles(), ["Hello", "Second"])
+        self.assertEqual(
+            self.bubbles(),
+            ["[%s] Hello" % self.stamp_for(first), "[%s] Second" % self.stamp_for(second)],
+        )
 
     def test_rewritten_message_is_not_lost(self):
         session = self.session()
@@ -186,15 +201,16 @@ class SyncTests(BridgeCase):
         session.sync()
         message["content"]["text"] = "The answer is 4"
         session.sync()
-        self.assertEqual(self.bubbles(), ["Thinking", "（dot 改了一条消息）\n\nThe answer is 4"])
+        s = self.stamp_for(message)
+        self.assertEqual(self.bubbles(), ["[%s] Thinking" % s, "[%s] （dot 改了一条消息）\n\nThe answer is 4" % s])
 
     def test_plain_text_from_other_devices_is_not_quoted_but_dot_reply_shows(self):
         session = self.session()
         session.sync()
         self.room.add("me", "from phone")
-        self.room.add("dot", "reply to phone")
+        reply = self.room.add("dot", "reply to phone")
         session.sync()
-        self.assertEqual(self.bubbles(), ["reply to phone"])
+        self.assertEqual(self.bubbles(), ["[%s] reply to phone" % self.stamp_for(reply)])
 
     def test_elsewhere_files_and_call_summaries_are_labeled_cleanly(self):
         session = self.session()
@@ -220,24 +236,62 @@ class SyncTests(BridgeCase):
         session.sync()
         self.assertEqual(self.bubbles(), ["dot answer"])
 
-    def test_next_chat_catches_up_from_where_the_last_one_stopped(self):
+    def test_next_chat_catches_up_capped_at_5_and_marks_older_seen(self):
         self.room.replies = [lambda m: self.room.add("dot", "hi")]
         self.turn(self.session(), "hello")
         self.out.clear()
-        for i in range(30):
-            self.room.add("dot", "missed %d" % i)
+        missed = []
+        for i in range(12):
+            self.room.add("me", "phone q %d" % i)
+            missed.append(self.room.add("dot", "missed %d" % i))
+        nxt = self.session()
+        nxt.sync()
+        items = self.bubble_items()
+        # 1 short notice + 5 newest independent bubbles (plain-text phone turns do not consume the cap)
+        self.assertEqual(len(items), 6)
+        self.assertEqual(len({mid for mid, _ in items}), 6)
+        self.assertIn("较早还有 7 条其他设备消息未展开", items[0][1])
+        self.assertEqual(
+            [text for _, text in items[1:]],
+            ["[%s] missed %d" % (self.stamp_for(missed[i]), i) for i in range(7, 12)],
+        )
+        # Re-syncing must never re-emit skipped or already-shown messages.
+        self.out.clear()
+        nxt.sync()
+        self.assertEqual(self.bubbles(), [])
+
+    def test_backlog_at_or_under_cap_shows_all_without_notice(self):
+        self.room.replies = [lambda m: self.room.add("dot", "hi")]
+        self.turn(self.session(), "hello")
+        self.out.clear()
+        missed = []
+        for i in range(5):
+            self.room.add("me", "phone %d" % i)
+            missed.append(self.room.add("dot", "reply %d" % i))
         self.session().sync()
-        shown = self.bubbles()
-        self.assertIn("还有 10 条", shown[0])
-        self.assertEqual(shown[1:], ["missed %d" % i for i in range(10, 30)])
+        items = self.bubble_items()
+        self.assertEqual(len(items), 5)
+        self.assertEqual(len({mid for mid, _ in items}), 5)
+        self.assertEqual(
+            [text for _, text in items],
+            ["[%s] reply %d" % (self.stamp_for(missed[i]), i) for i in range(5)],
+        )
+
+    def test_backlog_cap_is_configurable_via_env(self):
+        with mock.patch.dict(os.environ, {"ORCA_DOT_MAX_CATCH_UP": "3"}):
+            b = load_bridge()
+        self.assertEqual(b.MAX_CATCH_UP_SHOWN, 3)
+        with mock.patch.dict(os.environ, {"ORCA_DOT_MAX_CATCH_UP": "invalid"}):
+            b2 = load_bridge()
+        self.assertEqual(b2.MAX_CATCH_UP_SHOWN, 5)
 
     def test_unused_chat_does_not_swallow_missed_messages(self):
         self.turn(self.session(), "hello")
-        self.room.add("dot", "late")
+        late = self.room.add("dot", "late")
         self.session().sync()
         self.out.clear()
         self.session().sync()
-        self.assertEqual(self.bubbles(), ["late"])
+        self.assertEqual(self.bubbles(), ["[%s] late" % self.stamp_for(late)])
 
     def test_deleted_and_foreign_messages_are_ignored(self):
         session = self.session()
@@ -258,6 +312,26 @@ class SyncTests(BridgeCase):
         session.sync()
         self.assertEqual(len(self.room.requests), 1)
 
+    def test_idle_follow_survives_504_and_recovers(self):
+        session = self.session()
+        session.sync()
+        self.room.fail["GET"] = [self.bridge.ApiError(504), self.bridge.ApiError(504)]
+        late = self.room.add("dot", "after 504")
+        t = threading.Thread(target=session.follow, daemon=True)
+        t.start()
+        deadline = time.time() + 2.0
+        while not self.bubbles() and time.time() < deadline:
+            session.wake.set()
+            time.sleep(0.02)
+        session.close()
+        t.join(timeout=1.0)
+        self.assertEqual(self.bubbles(), ["[%s] after 504" % self.stamp_for(late)])
+        with open(os.path.join(self.bridge.STATE_DIR, "bridge.log"), encoding="utf-8") as f:
+            logs = f.read()
+        self.assertIn("idle sync failed", logs)
+        self.assertIn("idle sync recovered", logs)
+        self.assertNotIn("after 504", logs)
+
 
 class TurnTests(BridgeCase):
     def test_reply_and_no_echo_of_own_message(self):
@@ -268,6 +342,45 @@ class TurnTests(BridgeCase):
         self.assertEqual(self.bubbles(), ["hi there"])
         self.assertEqual(self.room.posts[0]["content"], {"text": "hello", "attachments": []})
         self.assertEqual(self.room.reads, [self.room.messages[-1]["created_at"]])
+
+    def test_in_turn_multi_message_reply_is_not_truncated_by_catch_up_cap(self):
+        session = self.session()
+        self.room.replies = [lambda m: [self.room.add("dot", "part %d" % i) for i in range(7)]]
+        self.assertEqual(self.turn(session, "explain"), "end_turn")
+        self.assertEqual(self.bubbles(), ["part %d" % i for i in range(7)])
+
+    def test_backlog_is_strictly_separated_from_current_turn_reply(self):
+        first = self.session()
+        self.room.replies = [lambda m: self.room.add("dot", "init")]
+        self.turn(first, "seed")
+        self.out.clear()
+
+        # 6 offline replies happen while Orca bridge is not running.
+        offline = [self.room.add("dot", "offline %d" % i) for i in range(6)]
+
+        # New bridge session receives a user message "1" -> reply must stay strictly in its own turn.
+        resumed = self.session()
+        self.room.replies = [lambda m: self.room.add("dot", "got it")]
+        self.assertEqual(self.turn(resumed, "1"), "end_turn")
+        self.assertEqual(self.bubbles(), ["got it"])
+        self.assertTrue(resumed.has_pending_backlog())
+
+        # Right after end_turn, backlog flushes OUTSIDE the turn: 1 notice + 5 newest independent bubbles.
+        self.out.clear()
+        emitted = resumed.flush_backlog()
+        self.assertEqual(emitted, 5)
+        items = self.bubble_items()
+        self.assertEqual(len(items), 6)
+        self.assertEqual(len({mid for mid, _ in items}), 6)
+        self.assertIn("较早还有 1 条其他设备消息未展开", items[0][1])
+        self.assertEqual(
+            [text for _, text in items[1:]],
+            ["[%s] offline %d" % (self.stamp_for(offline[i]), i) for i in range(1, 6)],
+        )
+        # Cursor is now saved; a subsequent session will not replay any of the 6 offline messages.
+        self.out.clear()
+        self.session().sync()
+        self.assertEqual(self.bubbles(), [])
 
     def test_own_message_seen_before_its_acknowledgement_is_not_echoed(self):
         session = self.session()
@@ -289,13 +402,16 @@ class TurnTests(BridgeCase):
 
     def test_failed_send_still_shows_missed_messages(self):
         self.turn(self.session(), "first")
-        self.room.add("dot", "late reply")
+        late = self.room.add("dot", "late reply")
         self.out.clear()
         self.room.fail["POST"] = [self.bridge.ApiError(401), self.bridge.ApiError(401)]
-        self.turn(self.session(), "second")
+        s2 = self.session()
+        self.turn(s2, "second")
+        self.assertIn("登录已过期", self.bubbles()[0])
+        s2.flush_backlog()
         shown = self.bubbles()
-        self.assertEqual(shown[0], "late reply")
-        self.assertIn("登录已过期", shown[1])
+        self.assertEqual(len(shown), 2)
+        self.assertEqual(shown[1], "[%s] late reply" % self.stamp_for(late))
 
     def test_offline_turn_reports_and_later_does_not_flood(self):
         for i in range(5):
@@ -452,6 +568,155 @@ class PromptTests(BridgeCase):
         self.assertLess(ts("2026-01-01T00:00:00Z"), ts("2026-01-01T00:00:00.5Z"))
         self.assertEqual(ts("2026-01-01T08:00:00+08:00"), ts("2026-01-01T00:00:00.000000Z"))
 
+    def test_local_time_formatting_and_markdown_safe_prefix(self):
+        from datetime import datetime, timedelta, timezone
+        tz8 = timezone(timedelta(hours=8))
+        now = datetime(2026, 6, 15, 8, 30, tzinfo=timezone.utc)
+        self.assertEqual(self.bridge.format_local_time("2026-06-15T07:12:00Z", now=now, tz=tz8), "15:12")
+        self.assertEqual(self.bridge.format_local_time("2026-06-14T15:40:00Z", now=now, tz=tz8), "06-14 23:40")
+        self.assertEqual(self.bridge.prefix_time("hello", "15:12"), "[15:12] hello")
+        self.assertEqual(self.bridge.prefix_time("# Heading", "15:12"), "[15:12]\n\n# Heading")
+        self.assertEqual(self.bridge.prefix_time("- item", "15:12"), "[15:12]\n\n- item")
+
+
+class SessionLifecycleTests(BridgeCase):
+    def test_session_load_restores_silently_and_starts_follow(self):
+        self.bridge.POST_TURN_FLUSH_DELAY_SECS = 0.02
+        self.room.replies = [lambda m: self.room.add("dot", "hi")]
+        self.turn(self.session(), "seed")
+        self.out.clear()
+
+        msg = self.room.add("dot", "phone reply")
+        self.bridge.handle({"jsonrpc": "2.0", "id": 10, "method": "session/load",
+                            "params": {"sessionId": "saved-1", "cwd": self.dir}})
+        # Response is immediate with models and NO replay updates before responding.
+        self.assertEqual(self.out[0]["id"], 10)
+        self.assertIn("models", self.out[0]["result"])
+        self.assertEqual(self.bubbles(), [])
+
+        deadline = time.time() + 1.5
+        while not self.bubbles() and time.time() < deadline:
+            time.sleep(0.02)
+        with self.bridge.sessions_lock:
+            loaded = self.bridge.sessions.pop("saved-1", None)
+        if loaded:
+            loaded.close(join=True)
+        self.assertEqual(self.bubbles(), ["[%s] phone reply" % self.stamp_for(msg)])
+        # Never marks phone unread as read during passive load sync.
+        self.assertEqual(len(self.room.reads), 1)  # only from initial seed turn
+
+    def test_sync_command_never_contacts_dot_and_emits_after_end_turn(self):
+        self.bridge.POST_TURN_FLUSH_DELAY_SECS = 0.02
+        self.room.replies = [lambda m: self.room.add("dot", "hi")]
+        self.turn(self.session(), "seed")
+        self.out.clear()
+        self.room.posts.clear()
+        self.room.reads.clear()
+
+        m1 = self.room.add("dot", "topic a")
+        m2 = self.room.add("dot", "topic b")
+        self.bridge.handle({"jsonrpc": "2.0", "id": 20, "method": "session/load",
+                            "params": {"sessionId": "sync-s", "cwd": self.dir}})
+        self.bridge.handle({"jsonrpc": "2.0", "id": 21, "method": "session/prompt",
+                            "params": {"sessionId": "sync-s", "prompt": [{"type": "text", "text": "/dot-sync"}]}})
+
+        deadline = time.time() + 1.5
+        while len(self.bubbles()) < 2 and time.time() < deadline:
+            time.sleep(0.02)
+        with self.bridge.sessions_lock:
+            s = self.bridge.sessions.pop("sync-s", None)
+        if s:
+            s.close(join=True)
+
+        # Never posted /dot-sync to Dot room, never marked phone unread as read.
+        self.assertEqual(self.room.posts, [])
+        self.assertEqual(self.room.reads, [])
+        # end_turn response for id=21 arrived BEFORE the out-of-turn session/update bubbles!
+        resp_idx = next(i for i, item in enumerate(self.out) if item.get("id") == 21)
+        update_idxs = [i for i, item in enumerate(self.out) if item.get("method") == "session/update"]
+        self.assertEqual(self.out[resp_idx]["result"], {"stopReason": "end_turn"})
+        self.assertTrue(update_idxs and all(i > resp_idx for i in update_idxs))
+        self.assertEqual(
+            self.bubbles(),
+            ["[%s] topic a" % self.stamp_for(m1), "[%s] topic b" % self.stamp_for(m2)],
+        )
+
+
+class WakeCheckTests(BridgeCase):
+    def _fake_orca(self, sent_calls, app_running=True, chats=None):
+        if chats is None:
+            chats = [{"orcaSessionId": "sid-dot", "kind": "chat", "agent": "qoder-cn", "state": "done"}]
+
+        def runner(orca_bin, args, timeout=15):
+            if args[:2] == ["status", "--json"]:
+                return {"ok": True, "result": {"app": {"running": app_running}, "runtime": {"reachable": app_running}}}
+            if args[:3] == ["agent", "list", "--json"]:
+                return {"ok": True, "result": {"agents": chats}}
+            if args[:2] == ["agent", "send"]:
+                sent_calls.append(args)
+                return {"ok": True, "result": {"accepted": True}}
+            return None
+
+        return runner
+
+    def test_wake_check_triggers_only_on_real_new_dot_message_and_respects_cooldown(self):
+        # Seed cursor via a completed turn.
+        self.room.replies = [lambda m: self.room.add("dot", "init")]
+        self.turn(self.session(), "seed")
+        self.room.posts.clear()
+        self.room.reads.clear()
+
+        sent = []
+        now_box = [1000.0]
+        with mock.patch.object(self.bridge, "find_orca_cli", return_value="/usr/local/bin/orca"):
+            # No new messages -> skip
+            r = self.bridge.run_wake_check(["--wake-check"], run_orca=self._fake_orca(sent), now_fn=lambda: now_box[0])
+            self.assertEqual(r, {"action": "skip", "reason": "no_new_messages"})
+
+            # Plain text from phone without Dot reply -> skip
+            self.room.add("me", "hello from phone")
+            r = self.bridge.run_wake_check(["--wake-check"], run_orca=self._fake_orca(sent), now_fn=lambda: now_box[0])
+            self.assertEqual(r, {"action": "skip", "reason": "no_new_messages"})
+
+            # Dot replies -> wakes Orca chat cleanly with /dot-sync!
+            self.room.add("dot", "hi from dot")
+            r = self.bridge.run_wake_check(["--wake-check"], run_orca=self._fake_orca(sent), now_fn=lambda: now_box[0])
+            self.assertEqual(r, {"action": "woken", "new_count": 1})
+            self.assertEqual(sent, [["agent", "send", "orca_session_id:sid-dot", "/dot-sync", "--json"]])
+            self.assertEqual(self.room.posts, [])
+            self.assertEqual(self.room.reads, [])
+
+            # Immediate retry -> blocked by cooldown
+            now_box[0] += 10.0
+            r = self.bridge.run_wake_check(["--wake-check"], run_orca=self._fake_orca(sent), now_fn=lambda: now_box[0])
+            self.assertEqual(r, {"action": "skip", "reason": "cooldown"})
+
+            # After cooldown with SAME newest message -> already_woken
+            now_box[0] += 120.0
+            r = self.bridge.run_wake_check(["--wake-check"], run_orca=self._fake_orca(sent), now_fn=lambda: now_box[0])
+            self.assertEqual(r, {"action": "skip", "reason": "already_woken"})
+
+            # If Orca is not running -> skips without waking
+            self.room.add("dot", "another")
+            r = self.bridge.run_wake_check(
+                ["--wake-check"], run_orca=self._fake_orca(sent, app_running=False), now_fn=lambda: now_box[0]
+            )
+            self.assertEqual(r, {"action": "skip", "reason": "orca_not_running"})
+
+    def test_wake_check_skips_when_bridge_lock_is_held(self):
+        self.assertFalse(self.bridge.is_bridge_running())
+        self.assertTrue(self.bridge.acquire_bridge_lock())
+        self.addCleanup(lambda: (
+            os.close(self.bridge._bridge_lock_fd) if self.bridge._bridge_lock_fd is not None else None,
+            setattr(self.bridge, "_bridge_lock_fd", None),
+        ))
+        # In the same process, flock on a separate fd detects shared lock from acquire_bridge_lock()!
+        self.assertTrue(self.bridge.is_bridge_running())
+        sent = []
+        r = self.bridge.run_wake_check(["--wake-check"], run_orca=self._fake_orca(sent))
+        self.assertEqual(r, {"action": "skip", "reason": "bridge_running"})
+        self.assertEqual(sent, [])
+
 
 class HttpTests(unittest.TestCase):
     def test_redirects_do_not_carry_credentials(self):
@@ -492,11 +757,18 @@ class StdioTests(unittest.TestCase):
                 return json.loads(process.stdout.readline())
 
             started = call(1, "initialize", {"protocolVersion": 1})
-            self.assertTrue(started["result"]["agentCapabilities"]["promptCapabilities"]["image"])
+            caps = started["result"]["agentCapabilities"]
+            self.assertTrue(caps["promptCapabilities"]["image"])
+            self.assertTrue(caps["loadSession"])
+            self.assertIn("resume", caps["sessionCapabilities"])
             session = call(2, "session/new", {"cwd": home})["result"]["sessionId"]
+            loaded = call(3, "session/load", {"sessionId": session, "cwd": home})
+            self.assertIn("models", loaded["result"])
             mail = {"sessionId": session, "prompt": [{"type": "text", "text": "──── From: someone"}]}
-            self.assertEqual(call(3, "session/prompt", mail)["result"], {"stopReason": "end_turn"})
-            self.assertEqual(call(4, "nope", {})["error"]["code"], -32601)
+            self.assertEqual(call(4, "session/prompt", mail)["result"], {"stopReason": "end_turn"})
+            sync_req = {"sessionId": session, "prompt": [{"type": "text", "text": "/sync"}]}
+            self.assertEqual(call(5, "session/prompt", sync_req)["result"], {"stopReason": "end_turn"})
+            self.assertEqual(call(6, "nope", {})["error"]["code"], -32601)
             _, errors = process.communicate(timeout=10)
             self.assertEqual((process.returncode, errors), (0, b""))
 
