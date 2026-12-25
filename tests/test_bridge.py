@@ -420,6 +420,19 @@ class PromptTests(BridgeCase):
         self.assertEqual(strip("[Orca: one]\n[Orca: two]\nhello"), "hello")
         self.assertEqual(strip("Orca: you were just created. Start your first-run setup."), "")
 
+    def test_first_run_block_never_reaches_dot(self):
+        strip = self.bridge.strip_orca_wrappers
+        block = (
+            "<orca-first-run>\n\n[Orca: you are in your first run. They no longer apply.]\n\n## First run\n\n"
+            "- You are new.\n- Don't give a tour. Explain a feature when it comes up.\n\n</orca-first-run>\n\n"
+        )
+        kickoff = "Orca: you were just created. Start your first-run setup."
+        self.assertEqual(strip(block + kickoff), "")
+        self.assertEqual(strip(block + "hello"), "hello")
+        self.assertEqual(strip(block + "[Orca: notes]\n<<<\nx\n>>>\n\nhello"), "hello")
+        self.assertEqual(strip("[Orca: notes]\n" + block + "hello"), "hello")
+        self.assertEqual(strip("what does <orca-first-run> mean?"), "what does <orca-first-run> mean?")
+
     def test_user_text_that_looks_similar_is_kept(self):
         self.assertEqual(self.bridge.strip_orca_wrappers("[Orca 怎么用]\n教我"), "[Orca 怎么用]\n教我")
 

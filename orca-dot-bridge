@@ -408,6 +408,9 @@ def emit(session_id, text, message_id):
 KICKOFF_RE = re.compile(r"^Orca: you were just created\.\s*Start your first-run setup\.?\s*$")
 WRAPPER_RE = re.compile(r"^\[Orca(?::| rules update\b| [a-z][a-z ]{0,40}:)")
 RULES_END_MARK = "Explain a feature when it comes up."
+# Newer Orca versions wrap a new bot's rules in a tag, on both the kickoff and the user's first message.
+TAG_BLOCK_RE = re.compile(r"^<(orca-[a-z-]{1,40})>\n.*?\n</\1>[ \t]*(?:\n|$)", re.S)
+TAG_END_RE = re.compile(r"^\s*</orca-[a-z-]{1,40}>")
 
 
 def strip_orca_wrappers(text):
@@ -416,11 +419,15 @@ def strip_orca_wrappers(text):
     for _ in range(20):
         if KICKOFF_RE.match(text):
             return ""
+        block = TAG_BLOCK_RE.match(text)
+        if block:
+            text = text[block.end():].lstrip()
+            continue
         if not WRAPPER_RE.match(text):
             break
         end = text.find(RULES_END_MARK, 0, 20000)
         if end != -1:
-            text = text[end + len(RULES_END_MARK):].lstrip()
+            text = TAG_END_RE.sub("", text[end + len(RULES_END_MARK):]).lstrip()
             continue
         fence = text.find("\n<<<\n", 0, 2000)
         close = text.find("\n>>>", fence + 5) if fence != -1 else -1

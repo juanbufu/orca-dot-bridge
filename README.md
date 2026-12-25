@@ -44,7 +44,23 @@ mkdir -p ~/.local/bin
 install -m 755 orca-dot-bridge/orca-dot-bridge ~/.local/bin/orca-dot-bridge
 ```
 
-装好后打开 Orca 的「设置 → 智能体」，找一个平时不用的智能体展开，把「命令」改成 `/Users/你的用户名/.local/bin/orca-dot-bridge`，再用它新建聊天。目前实测可用的是 Qoder CLI China。
+装好后，还要在 Orca 里做两步。
+
+**第一步：让一个智能体改用这个桥**
+
+1. 打开「设置 → 智能体」，找一个平时不用的智能体展开。目前实测可用的是「Qoder CLI 中国版」（Qoder CLI China）。
+2. 把「命令」改成 `/Users/你的用户名/.local/bin/orca-dot-bridge`。
+
+改完以后，所有用这个智能体的聊天都会连到 dot，所以别选你平时在用的。
+
+**第二步：新建一个 Orca Bot**
+
+1. 在左侧边栏的「Bots」旁边点 `+`，选「新建 bot」。
+2. 名称填 `Dot`，头像和简介随意。
+3. 「智能体」选第一步改过的那个，比如「Qoder CLI 中国版」。
+4. 点「创建」，Dot 就会出现在 Bots 里。
+
+点开 Dot 打个招呼，它回你就说明连上了。消息会以你的名义发给你真正的 dot，手机上也能看到。
 
 ## 用之前要知道
 

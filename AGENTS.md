@@ -19,7 +19,8 @@
 
 3. Ask the user which unused Orca agent to replace. This affects every chat with that agent. Qoder CLI China is tested. Some agents ignore the custom command in chats.
 4. Ask the user to open Settings → Agents in Orca, expand that agent, and set its command to the script's absolute path. Do not modify Orca's files.
-5. Have the user start a chat and send the first message. Anything you send reaches their real dot in their name.
+5. Have the user create an Orca bot: click `+` next to Bots in the sidebar, create a new bot, name it `Dot`, and pick the agent from step 3. Dot then appears under Bots.
+6. Have the user open that bot and send the first message. Anything you send reaches their real dot in their name.
 
 To update: pull, run `install` again, and stop the old bridge process while the chat is idle. Orca starts the new version on the next message. If something fails, check `~/.local/share/orca-dot-bridge/bridge.log`.
 

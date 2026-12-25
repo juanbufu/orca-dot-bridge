@@ -44,7 +44,23 @@ mkdir -p ~/.local/bin
 install -m 755 orca-dot-bridge/orca-dot-bridge ~/.local/bin/orca-dot-bridge
 ```
 
-Then open Settings → Agents in Orca, expand an agent you don't use, set its command to `/Users/<you>/.local/bin/orca-dot-bridge`, and start a new chat with it. We've tested it with Qoder CLI China.
+Then do two things in Orca.
+
+**Step 1: Point an agent at the bridge**
+
+1. Open Settings → Agents and expand an agent you don't use. We've tested it with Qoder CLI China.
+2. Set its command to `/Users/<you>/.local/bin/orca-dot-bridge`.
+
+Every chat that uses this agent will now go to your dot, so don't pick one you rely on.
+
+**Step 2: Create an Orca bot**
+
+1. In the left sidebar, click `+` next to Bots and choose to create a new bot.
+2. Name it `Dot`. The avatar and description are up to you.
+3. For its agent, pick the one you changed in step 1, such as Qoder CLI China.
+4. Create it. Dot now appears under Bots.
+
+Open Dot and say hi. If it replies, you're connected. Messages go to your real dot in your name, so you'll see them on your phone too.
 
 ## Good to know
 
