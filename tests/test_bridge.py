@@ -152,9 +152,6 @@ class BridgeCase(unittest.TestCase):
                 result[update["messageId"]] = result.get(update["messageId"], "") + update["content"]["text"]
         return list(result.items())
 
-    def stamp_for(self, message):
-        return self.bridge.format_local_time(message["created_at"])
-
     def turn(self, session, *blocks):
         blocks = [{"type": "text", "text": b} if isinstance(b, str) else b for b in blocks]
         return session.run_turn(blocks, threading.Event())
@@ -174,9 +171,9 @@ class SyncTests(BridgeCase):
         session = self.session()
         session.sync()
         self.assertEqual(self.bubbles(), [])
-        msg = self.room.add("dot", "new")
+        self.room.add("dot", "new")
         session.sync()
-        self.assertEqual(self.bubbles(), ["[%s] new" % self.stamp_for(msg)])
+        self.assertEqual(self.bubbles(), ["new"])
 
     def test_each_message_is_its_own_bubble_and_growth_appends(self):
         session = self.session()
@@ -184,13 +181,10 @@ class SyncTests(BridgeCase):
         first = self.room.add("dot", "Hel")
         session.sync()
         first["content"]["text"] = "Hello"
-        second = self.room.add("dot", "Second")
+        self.room.add("dot", "Second")
         session.sync()
         session.sync()
-        self.assertEqual(
-            self.bubbles(),
-            ["[%s] Hello" % self.stamp_for(first), "[%s] Second" % self.stamp_for(second)],
-        )
+        self.assertEqual(self.bubbles(), ["Hello", "Second"])
 
     def test_rewritten_message_is_not_lost(self):
         session = self.session()
@@ -201,16 +195,15 @@ class SyncTests(BridgeCase):
         session.sync()
         message["content"]["text"] = "The answer is 4"
         session.sync()
-        s = self.stamp_for(message)
-        self.assertEqual(self.bubbles(), ["[%s] Thinking" % s, "[%s] （dot 改了一条消息）\n\nThe answer is 4" % s])
+        self.assertEqual(self.bubbles(), ["Thinking", "（dot 改了一条消息）\n\nThe answer is 4"])
 
     def test_plain_text_from_other_devices_is_not_quoted_but_dot_reply_shows(self):
         session = self.session()
         session.sync()
         self.room.add("me", "from phone")
-        reply = self.room.add("dot", "reply to phone")
+        self.room.add("dot", "reply to phone")
         session.sync()
-        self.assertEqual(self.bubbles(), ["[%s] reply to phone" % self.stamp_for(reply)])
+        self.assertEqual(self.bubbles(), ["reply to phone"])
 
     def test_elsewhere_files_and_call_summaries_are_labeled_cleanly(self):
         session = self.session()
@@ -240,10 +233,9 @@ class SyncTests(BridgeCase):
         self.room.replies = [lambda m: self.room.add("dot", "hi")]
         self.turn(self.session(), "hello")
         self.out.clear()
-        missed = []
         for i in range(12):
             self.room.add("me", "phone q %d" % i)
-            missed.append(self.room.add("dot", "missed %d" % i))
+            self.room.add("dot", "missed %d" % i)
         nxt = self.session()
         nxt.sync()
         items = self.bubble_items()
@@ -251,10 +243,7 @@ class SyncTests(BridgeCase):
         self.assertEqual(len(items), 6)
         self.assertEqual(len({mid for mid, _ in items}), 6)
         self.assertIn("较早还有 7 条其他设备消息未展开", items[0][1])
-        self.assertEqual(
-            [text for _, text in items[1:]],
-            ["[%s] missed %d" % (self.stamp_for(missed[i]), i) for i in range(7, 12)],
-        )
+        self.assertEqual([text for _, text in items[1:]], ["missed %d" % i for i in range(7, 12)])
         # Re-syncing must never re-emit skipped or already-shown messages.
         self.out.clear()
         nxt.sync()
@@ -264,18 +253,14 @@ class SyncTests(BridgeCase):
         self.room.replies = [lambda m: self.room.add("dot", "hi")]
         self.turn(self.session(), "hello")
         self.out.clear()
-        missed = []
         for i in range(5):
             self.room.add("me", "phone %d" % i)
-            missed.append(self.room.add("dot", "reply %d" % i))
+            self.room.add("dot", "reply %d" % i)
         self.session().sync()
         items = self.bubble_items()
         self.assertEqual(len(items), 5)
         self.assertEqual(len({mid for mid, _ in items}), 5)
-        self.assertEqual(
-            [text for _, text in items],
-            ["[%s] reply %d" % (self.stamp_for(missed[i]), i) for i in range(5)],
-        )
+        self.assertEqual([text for _, text in items], ["reply %d" % i for i in range(5)])
 
     def test_backlog_cap_is_configurable_via_env(self):
         with mock.patch.dict(os.environ, {"ORCA_DOT_MAX_CATCH_UP": "3"}):
@@ -287,11 +272,11 @@ class SyncTests(BridgeCase):
 
     def test_unused_chat_does_not_swallow_missed_messages(self):
         self.turn(self.session(), "hello")
-        late = self.room.add("dot", "late")
+        self.room.add("dot", "late")
         self.session().sync()
         self.out.clear()
         self.session().sync()
-        self.assertEqual(self.bubbles(), ["[%s] late" % self.stamp_for(late)])
+        self.assertEqual(self.bubbles(), ["late"])
 
     def test_deleted_and_foreign_messages_are_ignored(self):
         session = self.session()
@@ -316,7 +301,7 @@ class SyncTests(BridgeCase):
         session = self.session()
         session.sync()
         self.room.fail["GET"] = [self.bridge.ApiError(504), self.bridge.ApiError(504)]
-        late = self.room.add("dot", "after 504")
+        self.room.add("dot", "after 504")
         t = threading.Thread(target=session.follow, daemon=True)
         t.start()
         deadline = time.time() + 2.0
@@ -325,7 +310,7 @@ class SyncTests(BridgeCase):
             time.sleep(0.02)
         session.close()
         t.join(timeout=1.0)
-        self.assertEqual(self.bubbles(), ["[%s] after 504" % self.stamp_for(late)])
+        self.assertEqual(self.bubbles(), ["after 504"])
         with open(os.path.join(self.bridge.STATE_DIR, "bridge.log"), encoding="utf-8") as f:
             logs = f.read()
         self.assertIn("idle sync failed", logs)
@@ -356,7 +341,8 @@ class TurnTests(BridgeCase):
         self.out.clear()
 
         # 6 offline replies happen while Orca bridge is not running.
-        offline = [self.room.add("dot", "offline %d" % i) for i in range(6)]
+        for i in range(6):
+            self.room.add("dot", "offline %d" % i)
 
         # New bridge session receives a user message "1" -> reply must stay strictly in its own turn.
         resumed = self.session()
@@ -373,10 +359,7 @@ class TurnTests(BridgeCase):
         self.assertEqual(len(items), 6)
         self.assertEqual(len({mid for mid, _ in items}), 6)
         self.assertIn("较早还有 1 条其他设备消息未展开", items[0][1])
-        self.assertEqual(
-            [text for _, text in items[1:]],
-            ["[%s] offline %d" % (self.stamp_for(offline[i]), i) for i in range(1, 6)],
-        )
+        self.assertEqual([text for _, text in items[1:]], ["offline %d" % i for i in range(1, 6)])
         # Cursor is now saved; a subsequent session will not replay any of the 6 offline messages.
         self.out.clear()
         self.session().sync()
@@ -402,7 +385,7 @@ class TurnTests(BridgeCase):
 
     def test_failed_send_still_shows_missed_messages(self):
         self.turn(self.session(), "first")
-        late = self.room.add("dot", "late reply")
+        self.room.add("dot", "late reply")
         self.out.clear()
         self.room.fail["POST"] = [self.bridge.ApiError(401), self.bridge.ApiError(401)]
         s2 = self.session()
@@ -411,7 +394,7 @@ class TurnTests(BridgeCase):
         s2.flush_backlog()
         shown = self.bubbles()
         self.assertEqual(len(shown), 2)
-        self.assertEqual(shown[1], "[%s] late reply" % self.stamp_for(late))
+        self.assertEqual(shown[1], "late reply")
 
     def test_offline_turn_reports_and_later_does_not_flood(self):
         for i in range(5):
@@ -568,16 +551,6 @@ class PromptTests(BridgeCase):
         self.assertLess(ts("2026-01-01T00:00:00Z"), ts("2026-01-01T00:00:00.5Z"))
         self.assertEqual(ts("2026-01-01T08:00:00+08:00"), ts("2026-01-01T00:00:00.000000Z"))
 
-    def test_local_time_formatting_and_markdown_safe_prefix(self):
-        from datetime import datetime, timedelta, timezone
-        tz8 = timezone(timedelta(hours=8))
-        now = datetime(2026, 6, 15, 8, 30, tzinfo=timezone.utc)
-        self.assertEqual(self.bridge.format_local_time("2026-06-15T07:12:00Z", now=now, tz=tz8), "15:12")
-        self.assertEqual(self.bridge.format_local_time("2026-06-14T15:40:00Z", now=now, tz=tz8), "06-14 23:40")
-        self.assertEqual(self.bridge.prefix_time("hello", "15:12"), "[15:12] hello")
-        self.assertEqual(self.bridge.prefix_time("# Heading", "15:12"), "[15:12]\n\n# Heading")
-        self.assertEqual(self.bridge.prefix_time("- item", "15:12"), "[15:12]\n\n- item")
-
 
 class SessionLifecycleTests(BridgeCase):
     def test_session_load_restores_silently_and_starts_follow(self):
@@ -586,7 +559,7 @@ class SessionLifecycleTests(BridgeCase):
         self.turn(self.session(), "seed")
         self.out.clear()
 
-        msg = self.room.add("dot", "phone reply")
+        self.room.add("dot", "phone reply")
         self.bridge.handle({"jsonrpc": "2.0", "id": 10, "method": "session/load",
                             "params": {"sessionId": "saved-1", "cwd": self.dir}})
         # Response is immediate with models and NO replay updates before responding.
@@ -601,7 +574,7 @@ class SessionLifecycleTests(BridgeCase):
             loaded = self.bridge.sessions.pop("saved-1", None)
         if loaded:
             loaded.close(join=True)
-        self.assertEqual(self.bubbles(), ["[%s] phone reply" % self.stamp_for(msg)])
+        self.assertEqual(self.bubbles(), ["phone reply"])
         # Never marks phone unread as read during passive load sync.
         self.assertEqual(len(self.room.reads), 1)  # only from initial seed turn
 
@@ -613,8 +586,8 @@ class SessionLifecycleTests(BridgeCase):
         self.room.posts.clear()
         self.room.reads.clear()
 
-        m1 = self.room.add("dot", "topic a")
-        m2 = self.room.add("dot", "topic b")
+        self.room.add("dot", "topic a")
+        self.room.add("dot", "topic b")
         self.bridge.handle({"jsonrpc": "2.0", "id": 20, "method": "session/load",
                             "params": {"sessionId": "sync-s", "cwd": self.dir}})
         self.bridge.handle({"jsonrpc": "2.0", "id": 21, "method": "session/prompt",
@@ -636,10 +609,7 @@ class SessionLifecycleTests(BridgeCase):
         update_idxs = [i for i, item in enumerate(self.out) if item.get("method") == "session/update"]
         self.assertEqual(self.out[resp_idx]["result"], {"stopReason": "end_turn"})
         self.assertTrue(update_idxs and all(i > resp_idx for i in update_idxs))
-        self.assertEqual(
-            self.bubbles(),
-            ["[%s] topic a" % self.stamp_for(m1), "[%s] topic b" % self.stamp_for(m2)],
-        )
+        self.assertEqual(self.bubbles(), ["topic a", "topic b"])
 
 
 class WakeCheckTests(BridgeCase):

@@ -26,7 +26,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 BASE_URL = "https://chatgpt.com/backend-api"
 
 
@@ -104,34 +104,6 @@ def parse_ts(value):
 
 def human_size(size):
     return "%.1f MB" % (size / 1048576.0) if size >= 1048576 else "%d KB" % max(1, size // 1024)
-
-
-_MD_BLOCK_RE = re.compile(r"^(?:#{1,6}\s|>|```|~~~|[-*+]\s|\d+[.)]\s|---+\s*$|\*\*\*+\s*$)")
-
-
-def format_local_time(value, now=None, tz=None):
-    """ISO timestamp -> short local time string: HH:MM if same date, else MM-DD HH:MM."""
-    us = parse_ts(value)
-    if not us:
-        return ""
-    moment = datetime.fromtimestamp(us / 1_000_000.0, tz=timezone.utc)
-    dt = moment.astimezone(tz) if tz is not None else moment.astimezone()
-    ref_base = now if now is not None else datetime.now(timezone.utc)
-    ref = ref_base.astimezone(tz) if tz is not None else ref_base.astimezone()
-    if dt.date() == ref.date():
-        return dt.strftime("%H:%M")
-    return dt.strftime("%m-%d %H:%M")
-
-
-def prefix_time(text, stamp):
-    """Attach a short [HH:MM] tag without breaking Markdown block syntax."""
-    if not stamp:
-        return text
-    if not text:
-        return "[%s]" % stamp
-    if _MD_BLOCK_RE.match(text.lstrip(" \t")):
-        return "[%s]\n\n%s" % (stamp, text)
-    return "[%s] %s" % (stamp, text)
 
 
 # --- HTTP ------------------------------------------------------------------
@@ -692,7 +664,6 @@ class Session:
         self.baseline = None  # messages up to here were shown before this chat
         self.newest = 0
         self.seen = {}  # message id -> raw text already shown
-        self.stamped = set()  # message ids whose time prefix has already been emitted
         self.edits = {}
         self.shown_files = set()
         self.shown_reactions = set()
@@ -774,7 +745,7 @@ class Session:
             if isinstance(emoji, str):
                 self.shown_reactions.add((message["id"], emoji))
 
-    def _emit_batch(self, room, items, include_time=False, truncated=False):
+    def _emit_batch(self, room, items, truncated=False):
         include_elsewhere = not self.turn_active
         fresh = [
             m for m in items
@@ -797,7 +768,7 @@ class Session:
                 self.shown_files.update((mid, i) for i in range(len(message_attachments(message))))
                 self._mark_reactions_seen(room, message)
             else:
-                if self.show(room, message, include_time=include_time):
+                if self.show(room, message):
                     emitted += 1
             self.newest = max(self.newest, parse_ts(message.get("created_at")))
         if self.used and self.newest and not self.pending_backlog:
@@ -847,7 +818,7 @@ class Session:
             truncated = self.backlog_truncated
             self.pending_backlog.clear()
             self.backlog_truncated = False
-            return self._emit_batch(room, items, include_time=True, truncated=truncated)
+            return self._emit_batch(room, items, truncated=truncated)
 
     def sync(self):
         """Show everything new in the room, oldest first."""
@@ -871,9 +842,9 @@ class Session:
                         filtered.append(message)
                 items = filtered
                 truncated = False
-            return self._emit_batch(room, items, include_time=not self.turn_active, truncated=truncated)
+            return self._emit_batch(room, items, truncated=truncated)
 
-    def show(self, room, message, include_time=False):
+    def show(self, room, message):
         mid = message["id"]
         sender = message.get("account_user_id")
         if message.get("deleted_at") or message.get("role") != "user" or sender not in (room.dot_id, room.human_id):
@@ -890,36 +861,25 @@ class Session:
             return emitted
 
         text, before = message_text(message), self.seen.get(mid)
-        stamp = format_local_time(message.get("created_at")) if include_time else ""
         updated = False
         if before is None or text.startswith(before):
             piece = text[len(before or ""):]
             if piece:
-                out = piece
-                if stamp and mid not in self.stamped:
-                    out = prefix_time(piece, stamp)
-                    self.stamped.add(mid)
-                emit(self.id, out, mid if mid not in self.edits else "%s-edit-%d" % (mid, self.edits[mid]))
+                emit(self.id, piece, mid if mid not in self.edits else "%s-edit-%d" % (mid, self.edits[mid]))
                 updated = True
             self.seen[mid] = text
         elif text.strip() != before.strip() and not before.startswith(text):
             # Orca can only append to a bubble, so a rewritten message gets a new one.
             self.edits[mid] = self.edits.get(mid, 0) + 1
-            body = "（dot 改了一条消息）\n\n" + text
-            emit(self.id, prefix_time(body, stamp) if stamp else body, "%s-edit-%d" % (mid, self.edits[mid]))
+            emit(self.id, "（dot 改了一条消息）\n\n" + text, "%s-edit-%d" % (mid, self.edits[mid]))
             self.seen[mid] = text
-            self.stamped.add(mid)
             updated = True
         for index, attachment in enumerate(message_attachments(message)):
             if (mid, index) not in self.shown_files:
                 self.shown_files.add((mid, index))
                 line = self.describe_attachment(room, attachment, text)
                 if line:
-                    if stamp and mid not in self.stamped:
-                        emit(self.id, "[%s]\n\n%s\n" % (stamp, line), mid)
-                        self.stamped.add(mid)
-                    else:
-                        emit(self.id, ("\n\n" if text else "") + line + "\n", mid)
+                    emit(self.id, ("\n\n" if text else "") + line + "\n", mid)
                     updated = True
         if updated:
             self.dot_updates += 1

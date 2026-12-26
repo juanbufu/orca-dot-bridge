@@ -48,7 +48,7 @@ sequenceDiagram
 | `http`, `authed`, `api` | Requests and auth |
 | `Room` | Dot room: read, send, upload, download |
 | `read_prompt` | Parses an Orca prompt into text and files |
-| `Session.sync` | Shows new messages in Orca (capped catch-up outside turns, with local timestamps) |
+| `Session.sync` | Shows new messages in Orca (capped catch-up outside turns) |
 | `Session.take_turn` | Holds pre-turn backlog aside, sends one message, waits for reply, then flushes backlog out-of-turn |
 | `handle` | Handles Orca's ACP calls (`initialize`, `session/new`, `session/load`, `session/resume`, `session/prompt`, `/sync`) |
 | `run_wake_check` | Optional `--wake-check` one-shot monitor for `launchd` (read-only room poll + `orca agent send`) |

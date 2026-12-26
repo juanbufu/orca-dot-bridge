@@ -26,7 +26,7 @@ Your dot has its own chat room in ChatGPT. Your phone, the web and Codex all joi
 ## What you get
 
 - **Pick up where you left off.** Start a chat on your phone, and it's waiting when you come back to Orca. Supports ACP `session/load` to silently resume sessions without triggering the "couldn't reopen its earlier session" warning.
-- **Clean catch-up bubbles.** Offline backlog messages are replayed out-of-turn as separate bubbles with a short local timestamp (e.g. `[15:12]`), strictly separated from the current turn's new reply. Expands up to the 5 most recent messages by default (configurable via `ORCA_DOT_MAX_CATCH_UP`) and shows a single deduplicated notice for older ones.
+- **Clean catch-up bubbles.** Offline backlog messages are replayed out-of-turn as separate bubbles, strictly separated from the current turn's new reply. Expands up to the 5 most recent messages by default (configurable via `ORCA_DOT_MAX_CATCH_UP`) and shows a single deduplicated notice for older ones.
 - **On-demand & optional wake sync.** Send `/sync` (or `/dot-sync`) for on-demand catch-up sync without forwarding to your dot or marking messages as read, plus an optional macOS `launchd` template to auto-wake on new messages after Orca reclaims an idle process.
 - **Files both ways.** Drop in images and files up to 30 MB each. Files from your dot go into `~/Downloads/dot`.
 - **Safe retries.** Retries reuse the same ID, so a failed send shouldn't arrive twice.
